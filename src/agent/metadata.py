@@ -98,9 +98,7 @@ MONTH_MAP: dict[str, str] = {
 
 # Context exclusion patterns for grower basket false-positive filtering
 _CONTEXT_EXCLUDE: list[re.Pattern[str]] = [
-    re.compile(r'(?:add[- ]?back|added\s+back)', re.I),
     re.compile(r'(?:monitoring|consulting|management)\s.*?fees?', re.I),
-    re.compile(r'["\u201c][\w\s]+["\u201d]\s+(?:means|shall\s+mean)', re.I),
     re.compile(r'(?:Increased?|Incremental)\s+(?:Commitments?|Facility)', re.I),
     re.compile(r'(?:commitment|closing|arrangement)\s+fees?', re.I),
     re.compile(r'(?:Aggregate|Total)\s+(?:Secured\s+)?(?:Debt|Indebtedness)', re.I),
@@ -192,11 +190,10 @@ _COMPANY_ABBREVS: set[str] = {
 
 # Grower basket metric regexes
 _EBITDA_METRICS: str = (
-    r'(?:Consolidated\s+)?(?:Adjusted\s+)?(?:Pro\s+Forma\s+)?EBITDA(?:X)?'
-    r'|Relevant\s+EBITDA'
-    r'|LTM\s+EBITDA'
-    r'|(?:Annualized|Run[- ]Rate|TTM)\s+EBITDA'
-    r'|Credit\s+Agreement\s+EBITDA'
+    r'(?:(?:Consolidated|Adjusted|Applicable|Combined|Total|Cash|Net|Target|'
+    r'Annualized|Pro\s+Forma|LTM|TTM|Run[- ]?Rate|Four\s+Quarter|'
+    r'Credit\s+Agreement|Relevant|Closing\s+Date|Senior\s+Secured)\s+){0,3}'
+    r'EBITDA[XR]?'
 )
 
 _ASSET_METRICS: str = (
@@ -1205,15 +1202,50 @@ def extract_filing_date(filename: str) -> str | None:
     return None
 
 
-def extract_grower_baskets(text: str) -> dict[str, Any]:
+def extract_grower_baskets(
+    text: str,
+    definitions: list[Any] | None = None,
+) -> dict[str, Any]:
     """Extract grower basket dollar amounts from the full CA text.
 
     Returns dict with closing_ebitda_mm, ebitda_source, has_grower_baskets,
     grower_basket_amounts_mm, ebitda_confidence, and other details.
     """
+    # ── Tier 0: definitions-based EBITDA ────────────────────────────────
+    _EBITDA_DEF_TERMS: set[str] = {
+        'closing date ebitda', 'initial ebitda', 'base ebitda', 'deemed ebitda',
+    }
+    if definitions:
+        for defn in definitions:
+            term: str = getattr(defn, 'term', '') or ''
+            if term.lower().strip() not in _EBITDA_DEF_TERMS:
+                continue
+            def_text: str = getattr(defn, 'definition_text', '') or ''
+            # Look for a short definition that is essentially just a dollar amount
+            dollar_match = re.search(
+                r'\$\s*([0-9][0-9,. ]*(?:\s*(?:million|billion))?)',
+                def_text,
+            )
+            if dollar_match and len(def_text) < 200:
+                amt = _parse_dollar_amount(dollar_match.group(1))
+                if amt is not None and 1.0 <= amt <= 50000.0:
+                    return {
+                        'closing_ebitda_mm': round(amt, 2),
+                        'ebitda_source': 'definition',
+                        'has_grower_baskets': False,
+                        'grower_basket_amounts_mm': [],
+                        'ebitda_confidence': 'high',
+                        'ebitda_definition_term': term,
+                        'asset_metric_amounts_mm': None,
+                        'context_excluded_count': 0,
+                    }
+
+    # ── Tier 1: grower-basket regex extraction ──────────────────────────
     DOLLAR_CAP: str = r'\$\s*([0-9][0-9,. ]*(?:\s*(?:million|billion))?)'
     PCT_CAP: str = r'([0-9]+\.?[0-9]*)\s*%'
-    ENUM_PREFIX: str = r'(?:\(?\s*(?:[xia-z0-9]+\s*\)\s*)?)?'
+    ENUM_PREFIX: str = r'(?:(?:\(?\s*[xia-zA-Z0-9]+\s*\)\s*)*)?'
+
+    FILLER: str = r'(?:an\s+amount\s+(?:equal\s+to|not\s+to\s+exceed)\s+)?'
 
     def _build_patterns(
         metric_re: str,
@@ -1222,7 +1254,7 @@ def extract_grower_baskets(text: str) -> dict[str, Any]:
         fwd: re.Pattern[str] = re.compile(
             r'greater\s+of\s+' + ENUM_PREFIX
             + DOLLAR_CAP + r'\s+and\s+' + ENUM_PREFIX
-            + PCT_CAP + r'\s*of\s+(?:' + metric_re + r')',
+            + FILLER + PCT_CAP + r'\s*of\s+(?:' + metric_re + r')',
             re.IGNORECASE,
         )
         rev: re.Pattern[str] = re.compile(
@@ -1234,7 +1266,7 @@ def extract_grower_baskets(text: str) -> dict[str, Any]:
         mult: re.Pattern[str] = re.compile(
             r'greater\s+of\s+' + ENUM_PREFIX
             + DOLLAR_CAP + r'\s+and\s+' + ENUM_PREFIX
-            + r'([0-9]+\.?[0-9]*)\s+times?\s+'
+            + r'([0-9]+\.?[0-9]*)\s*(?:x|times?)\s+'
             r'(?:the\s+)?(?:' + metric_re + r')',
             re.IGNORECASE,
         )

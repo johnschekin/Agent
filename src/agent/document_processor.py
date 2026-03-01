@@ -471,7 +471,7 @@ def process_document_text(
     facility_confidence = (
         facility_sizes.get("facility_confidence", "none") if facility_sizes else "none"
     )
-    grower_data = extract_grower_baskets(normalized_text)
+    grower_data = extract_grower_baskets(normalized_text, definitions=definitions)
     closing_ebitda_mm = (
         grower_data.get("closing_ebitda_mm") if grower_data else None
     )

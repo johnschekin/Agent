@@ -305,3 +305,180 @@ class TestExtractGrowerBaskets:
         text = "the greater of $100,000,000 and 100% of Consolidated EBITDA"
         result = extract_grower_baskets(text)
         assert "closing_ebitda_mm" in result
+
+    # ── Wider EBITDA metrics ────────────────────────────────────────────
+
+    def test_applicable_ebitda(self) -> None:
+        """Issue 1: 'Applicable EBITDA' was missed by old regex."""
+        text = "the greater of $50,000,000 and 25% of Applicable EBITDA"
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 200.0  # 50 / 0.25
+
+    def test_ltm_consolidated_ebitda(self) -> None:
+        """Issue 1: 'LTM Consolidated EBITDA' needs multi-word prefix."""
+        text = "the greater of $100,000,000 and 50% of LTM Consolidated EBITDA"
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 200.0  # 100 / 0.50
+
+    def test_four_quarter_consolidated_ebitda(self) -> None:
+        """Issue 1: 'Four Quarter Consolidated EBITDA' was missed."""
+        text = "the greater of $75,000,000 and 25% of Four Quarter Consolidated EBITDA"
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 300.0  # 75 / 0.25
+
+    def test_combined_ebitda(self) -> None:
+        """Issue 1: 'Combined EBITDA' was missed."""
+        text = "the greater of $200,000,000 and 100% of Combined EBITDA"
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 200.0
+
+    def test_cash_ebitda(self) -> None:
+        """Issue 1: 'Cash EBITDA' was missed."""
+        text = "the greater of $30,000,000 and 15% of Cash EBITDA"
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 200.0  # 30 / 0.15
+
+    # ── Add-back context no longer excluded ─────────────────────────────
+
+    def test_addback_cap_not_excluded(self) -> None:
+        """Issue 2: add-back cap formulas use same EBITDA, should not be excluded."""
+        # 300 chars of add-back context before the grower pattern
+        prefix = (
+            "EBITDA definition includes certain add-backs, provided that "
+            "the aggregate amount of all add-backs and adjustments added back "
+            "to Consolidated Net Income pursuant to this definition shall not "
+            "exceed "
+        )
+        text = prefix + "the greater of $25,000,000 and 15% of Consolidated EBITDA"
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        # Should NOT be filtered out
+        assert len(result.get("grower_basket_amounts_mm", [])) > 0
+
+    # ── Double enum prefix ──────────────────────────────────────────────
+
+    def test_double_enum_prefix(self) -> None:
+        """Issue 3: double-level enums like (A) (I) should be accepted."""
+        text = (
+            "the greater of (A) (I) $200,000,000 and "
+            "(II) 20% of Consolidated EBITDA"
+        )
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 1000.0  # 200 / 0.20
+
+    # ── Filler text ─────────────────────────────────────────────────────
+
+    def test_filler_amount_equal_to(self) -> None:
+        """Issue 4: 'an amount equal to' filler before percentage."""
+        text = (
+            "the greater of $50,000,000 and an amount equal to "
+            "20% of Consolidated EBITDA"
+        )
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 250.0  # 50 / 0.20
+
+    def test_filler_not_to_exceed(self) -> None:
+        """Issue 4: 'an amount not to exceed' filler before percentage."""
+        text = (
+            "the greater of $50,000,000 and an amount not to exceed "
+            "20% of Consolidated EBITDA"
+        )
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 250.0
+
+    # ── x multiplier syntax ────────────────────────────────────────────
+
+    def test_x_multiplier(self) -> None:
+        """Issue 5: '1.0x Consolidated EBITDA' should be matched."""
+        text = "the greater of $200,000,000 and 1.0x Consolidated EBITDA"
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 200.0  # 200 / 1.0
+
+    def test_x_multiplier_no_space(self) -> None:
+        """Issue 5: '2x EBITDA' with no space before 'x'."""
+        text = "the greater of $100,000,000 and 2x Consolidated EBITDA"
+        result = extract_grower_baskets(text)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 50.0  # 100 / 2.0
+
+    # ── Tier 0: definitions-based EBITDA ────────────────────────────────
+
+    def test_tier0_closing_date_ebitda(self) -> None:
+        """Issue 6: definitions with direct dollar amount for Closing Date EBITDA."""
+        from types import SimpleNamespace
+
+        mock_defs = [
+            SimpleNamespace(
+                term="Closing Date EBITDA",
+                definition_text="means $285,000,000.",
+            ),
+        ]
+        result = extract_grower_baskets("no grower baskets here", definitions=mock_defs)
+        assert result["closing_ebitda_mm"] == 285.0
+        assert result["ebitda_source"] == "definition"
+        assert result["ebitda_confidence"] == "high"
+        assert result["ebitda_definition_term"] == "Closing Date EBITDA"
+
+    def test_tier0_base_ebitda(self) -> None:
+        """Issue 6: 'Base EBITDA' definition with dollar amount."""
+        from types import SimpleNamespace
+
+        mock_defs = [
+            SimpleNamespace(
+                term="Base EBITDA",
+                definition_text="means $150,000,000 for the trailing twelve months.",
+            ),
+        ]
+        result = extract_grower_baskets("no baskets", definitions=mock_defs)
+        assert result["closing_ebitda_mm"] == 150.0
+        assert result["ebitda_source"] == "definition"
+
+    def test_tier0_skips_long_definitions(self) -> None:
+        """Issue 6: long definitions (>200 chars) should not be treated as Tier 0."""
+        from types import SimpleNamespace
+
+        long_text = (
+            "means, for any period, (a) Consolidated Net Income for such period "
+            "plus (b) depreciation and amortization expense plus (c) interest "
+            "expense and related charges, in each case, determined on a consolidated basis "
+            "in accordance with GAAP. The initial Closing Date EBITDA shall be $285,000,000."
+        )
+        mock_defs = [
+            SimpleNamespace(
+                term="Closing Date EBITDA",
+                definition_text=long_text,
+            ),
+        ]
+        # Should fall through to regex extraction (no match in this text)
+        result = extract_grower_baskets("no grower baskets", definitions=mock_defs)
+        assert result["ebitda_source"] != "definition"
+
+    def test_tier0_ignores_unrelated_terms(self) -> None:
+        """Issue 6: only specific EBITDA-related terms should trigger Tier 0."""
+        from types import SimpleNamespace
+
+        mock_defs = [
+            SimpleNamespace(
+                term="EBITDA",
+                definition_text="means $500,000,000.",
+            ),
+        ]
+        # Plain "EBITDA" is NOT in the Tier 0 term set
+        result = extract_grower_baskets("no baskets", definitions=mock_defs)
+        assert result.get("ebitda_source") != "definition"
+
+    def test_definitions_none_fallback(self) -> None:
+        """Issue 7: definitions=None falls back to regex extraction."""
+        text = "the greater of $100,000,000 and 100% of Consolidated EBITDA"
+        result = extract_grower_baskets(text, definitions=None)
+        assert result.get("has_grower_baskets") is True
+        assert result["closing_ebitda_mm"] == 100.0
