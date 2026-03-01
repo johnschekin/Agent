@@ -257,6 +257,13 @@ def _clean_entity_name(name: str) -> str:
         r'\s*,\s+a\s+(?:' + US_STATES + r')\s*$',
         '', name, flags=re.IGNORECASE,
     ).strip()
+    # Strip DIP (debtor-in-possession) qualifiers from Chapter 11 agreements
+    name = re.sub(
+        r'\s*,\s+(?:a\s+)?(?:[\w\s]+\s+and\s+)?(?:a\s+)?'
+        r'[Dd]ebtor(?:[s\-\s]*[Ii]n[- ][Pp]ossession)?'
+        r'(?:\s+under\s+[Cc]hapter\s+11\b.*)?$',
+        '', name,
+    ).strip()
     return name.strip().rstrip(',').strip()
 
 
@@ -290,8 +297,12 @@ def _is_bad_borrower(name: str) -> bool:
     # Known noise words
     if nl in ('the', 'each', 'collectively', 'among', 'be merged'):
         return True
-    # Contains preamble/title text
-    if any(frag in nl for frag in ('agreement', 'dated', 'as of', 'credit')):
+    # Contains preamble/title text (use specific phrases to avoid
+    # false-positiving on "Credit Acceptance Corp" or "Private Credit Fund")
+    if any(frag in nl for frag in (
+        'agreement', 'dated', 'as of',
+        'credit agreement', 'credit facility',
+    )):
         return True
     # Contains agent role
     if 'administrative agent' in nl or 'collateral agent' in nl:
@@ -299,11 +310,12 @@ def _is_bad_borrower(name: str) -> bool:
     # Is a known bank name
     if _is_known_agent(name):
         return True
-    # Role descriptors
-    if nl in ('consenting lenders', 'debtors-in-possession'):
+    # Role descriptors (exact matches for bare noise names)
+    if nl in ('consenting lenders', 'debtors-in-possession',
+              'debtor-in-possession', 'debtors'):
         return True
-    # Contains "lender" or "debtor"
-    if any(w in nl for w in ('lender', 'debtor')):
+    # Contains "lender" (never a real borrower name)
+    if 'lender' in nl:
         return True
     return False
 
