@@ -1,7 +1,7 @@
 """Tests for agent.doc_parser — VP doc_parser port."""
 from __future__ import annotations
 
-from agent.doc_parser import DocOutline, _detect_ocr_text, _is_toc_entry, parse_xref
+from agent.doc_parser import DocOutline, _detect_ocr_text, _int_to_roman, _is_toc_entry, parse_xref
 from agent.parsing_types import Err, ParsedXref
 
 
@@ -346,3 +346,193 @@ class TestSignal5OcrBypass:
         outline = DocOutline.from_text(text)
         # Should detect at least 2 articles (not zero due to Signal 5 over-rejection)
         assert len(outline.articles) >= 2
+
+
+# ── P6: Article detection gaps ────────────────────────────────────────
+
+
+class TestSectionTopLevelTitleCase:
+    """P6-fix 1: title-case 'Section N' fallback as article-equivalent."""
+
+    def test_title_case_section_detected_as_article(self) -> None:
+        """Documents using title-case 'Section 1' as top-level divisions
+        should have those sections treated as articles."""
+        text = (
+            "LOAN AGREEMENT\n\n"
+            "Section 1 Definitions\n\n"
+            "1.01 Defined Terms. As used in this Agreement.\n\n"
+            "1.02 Other Interpretive Provisions. Unless otherwise specified.\n\n"
+            "Section 2 The Credits\n\n"
+            "2.01 The Commitments. Subject to the terms.\n\n"
+            "2.02 Loans and Borrowings. Each Loan shall be made.\n\n"
+            "Section 3 Conditions Precedent\n\n"
+            "3.01 Conditions of Initial Credit Event. The obligation.\n\n"
+        )
+        outline = DocOutline.from_text(text)
+        # Title-case "Section N" should be detected as article-equivalents
+        assert len(outline.articles) >= 3
+        art_nums = [a.num for a in outline.articles]
+        assert 1 in art_nums
+        assert 2 in art_nums
+        assert 3 in art_nums
+
+    def test_title_case_not_used_when_allcaps_present(self) -> None:
+        """When ALL-CAPS 'SECTION N' matches exist, title-case fallback is NOT used."""
+        text = (
+            "SECTION 1 DEFINITIONS\n\n"
+            "1.01 Defined Terms. As used in this Agreement.\n\n"
+            "SECTION 2 THE CREDITS\n\n"
+            "2.01 The Commitments. Subject to the terms.\n\n"
+        )
+        outline = DocOutline.from_text(text)
+        # ALL-CAPS should match directly, no need for fallback
+        assert len(outline.articles) >= 2
+
+    def test_title_case_roman_numeral(self) -> None:
+        """Title-case 'Section IV' with Roman numeral should be detected."""
+        text = (
+            "Section I Definitions\n\n"
+            "1.01 Defined Terms. As used in this Agreement.\n\n"
+            "Section II The Credits\n\n"
+            "2.01 The Commitments. Subject to the terms.\n\n"
+            "Section IV Negative Covenants\n\n"
+            "4.01 Indebtedness. The Borrower will not create.\n\n"
+        )
+        outline = DocOutline.from_text(text)
+        assert len(outline.articles) >= 3
+
+
+class TestChapterCitationGuard:
+    """P6-fix 2: reject 'Chapter V of the Act' citation false positives."""
+
+    def test_chapter_of_the_act_rejected(self) -> None:
+        """'Chapter V of the Act' should NOT be detected as an article heading."""
+        text = (
+            "The Borrower shall comply with Chapter V of the Act and all "
+            "applicable regulations thereunder.\n\n"
+            "The Borrower shall also comply with Chapter 11 of the Bankruptcy Code "
+            "to the extent applicable.\n\n"
+            "Furthermore, Chapter 9 of the UCC governs secured transactions.\n\n"
+        )
+        outline = DocOutline.from_text(text)
+        # None of these citations should be article headings
+        assert len(outline.articles) == 0
+
+    def test_real_chapter_headings_still_detected(self) -> None:
+        """Real 'Chapter 1' headings (not citations) should still be detected."""
+        text = (
+            "Chapter 1\n"
+            "Definitions\n\n"
+            "1.01 Defined Terms. As used in this Agreement.\n\n"
+            "Chapter 2\n"
+            "The Credits\n\n"
+            "2.01 The Commitments. Subject to the terms.\n\n"
+        )
+        outline = DocOutline.from_text(text)
+        assert len(outline.articles) >= 2
+        art_nums = [a.num for a in outline.articles]
+        assert 1 in art_nums
+        assert 2 in art_nums
+
+    def test_chapter_of_agreement_rejected(self) -> None:
+        """'Chapter 3 of this Agreement' citation should be rejected."""
+        text = (
+            "As described in Chapter 3 of this Agreement, the Borrower shall "
+            "maintain insurance coverage at all times.\n\n"
+        )
+        outline = DocOutline.from_text(text)
+        assert len(outline.articles) == 0
+
+
+class TestOrphanSectionRescue:
+    """P6-fix 3: synthesize missing articles for orphaned sections."""
+
+    def test_orphan_sections_get_synthetic_article(self) -> None:
+        """Sections whose major number doesn't match any article should get
+        a synthetic article created for them."""
+        text = (
+            "ARTICLE I\n"
+            "DEFINITIONS\n\n"
+            "1.01 Defined Terms. As used in this Agreement.\n\n"
+            "1.02 Other Interpretive Provisions. Unless otherwise specified.\n\n"
+            "ARTICLE II\n"
+            "THE CREDITS\n\n"
+            "2.01 The Commitments. Subject to the terms.\n\n"
+            # Sections 26.01/26.02 exist but there is no ARTICLE XXVI
+            "26.01 Governing Law. This Agreement shall be governed by New York law.\n\n"
+            "26.02 Jurisdiction. Each party submits to the jurisdiction.\n\n"
+        )
+        outline = DocOutline.from_text(text)
+        art_nums = [a.num for a in outline.articles]
+        # Article 26 should be synthesized for orphan sections 26.01, 26.02
+        assert 26 in art_nums
+        # Original articles should still be present
+        assert 1 in art_nums
+        assert 2 in art_nums
+
+    def test_non_orphan_sections_unaffected(self) -> None:
+        """Sections that DO match an existing article should NOT create duplicates."""
+        text = (
+            "ARTICLE I\n"
+            "DEFINITIONS\n\n"
+            "1.01 Defined Terms. As used in this Agreement.\n\n"
+            "1.02 Other Interpretive Provisions. Unless otherwise specified.\n\n"
+            "ARTICLE II\n"
+            "THE CREDITS\n\n"
+            "2.01 The Commitments. Subject to the terms.\n\n"
+        )
+        outline = DocOutline.from_text(text)
+        art_nums = [a.num for a in outline.articles]
+        # Should have exactly articles 1 and 2, no duplicates
+        assert art_nums.count(1) == 1
+        assert art_nums.count(2) == 1
+
+    def test_multiple_orphan_groups(self) -> None:
+        """Multiple orphan groups should each get their own synthetic article.
+
+        Uses many articles so that orphan sections have monotonically increasing
+        minor numbers within each group (avoiding the monotonic enforcement
+        filter that drops non-increasing minors within the same article_num).
+        """
+        # Build a document with articles 1..9 and orphan sections for 10 and 11.
+        # We need enough real articles so that the char-range-based article_num
+        # assignment can distinguish the orphan groups.
+        parts = []
+        for i in range(1, 10):
+            parts.append(f"ARTICLE {_int_to_roman(i)}\n")
+            parts.append(f"HEADING FOR ARTICLE {i}\n\n")
+            parts.append(
+                f"Section {i}.01 First Section. This is the content of section {i}.01 "
+                f"which provides important terms and conditions for this article.\n\n"
+            )
+            parts.append(
+                f"Section {i}.02 Second Section. This is the content of section {i}.02 "
+                f"which provides additional terms for this article number {i}.\n\n"
+            )
+        # Orphan group 1: article 10 missing
+        parts.append(
+            "Section 10.01 Notices. All notices, requests, consents, claims, demands, waivers, "
+            "and other communications hereunder shall be in writing.\n\n"
+        )
+        parts.append(
+            "Section 10.02 Amendments. No amendment or waiver of any provision of this "
+            "Agreement or any other Loan Document shall be effective.\n\n"
+        )
+        # Orphan group 2: article 11 missing
+        parts.append(
+            "Section 11.01 Governing Law. This Agreement and each other Loan Document "
+            "shall be governed by the law of the State of New York.\n\n"
+        )
+        parts.append(
+            "Section 11.02 Jurisdiction. Each party hereto irrevocably and unconditionally "
+            "submits to the nonexclusive jurisdiction of courts.\n\n"
+        )
+        text = "".join(parts)
+        outline = DocOutline.from_text(text)
+        art_nums = [a.num for a in outline.articles]
+        # Articles 1-9 should be detected from ARTICLE headings
+        for i in range(1, 10):
+            assert i in art_nums, f"Article {i} not found"
+        # Articles 10, 11 should be synthesized for orphan sections
+        assert 10 in art_nums, "Synthetic article 10 not found"
+        assert 11 in art_nums, "Synthetic article 11 not found"

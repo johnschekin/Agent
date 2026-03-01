@@ -122,6 +122,15 @@ _SECTION_TOPLEVEL_RE = re.compile(
     r"(?:^|\n)\s*SECTION\s+(\d+|[IVX]+)\.?\s+([A-Z][A-Z\s,&\-]+)?",
 )
 
+# P6-fix 1: Title-case "Section N" as top-level division.
+# Fallback for documents that use title-case "Section 1" / "Section 14" as
+# top-level article-equivalent headings. Only used when _SECTION_TOPLEVEL_RE
+# (ALL-CAPS) returns zero matches.  Must NOT conflict with _SECTION_STRICT_RE
+# (which matches "Section 1.01" sub-sections with a dot-separated minor number).
+_SECTION_TOPLEVEL_TITLE_RE = re.compile(
+    r"(?:^|\n)\s*Section\s+(\d+|[IVX]+)\.?\s+(.+?)(?:\n|$)",
+)
+
 # Section heading (strict): "Section 2.14 Some Heading" or "SECTION 2.14: Heading"
 # Heading capture stops at newline ([^\n]*) to prevent cross-paragraph matches.
 # Post-processing in _detect_sections() truncates to 120 chars and strips punctuation.
@@ -1141,6 +1150,43 @@ class DocOutline:
                     major = int(m.group(1))
                     if major in known_article_nums:
                         sec["article_num"] = major
+
+                # P6-fix 3: Orphan section rescue — synthesize missing articles
+                # for sections whose major number doesn't map to any existing
+                # article.  Example: sections 26.01, 26.02 exist but article 26
+                # was not detected; create a synthetic article 26 to house them.
+                orphan_majors: dict[int, list[dict[str, Any]]] = defaultdict(list)
+                for sec in raw_sections:
+                    sec_m = re.match(r"^(\d+)\.", sec.get("number", ""))
+                    if not sec_m:
+                        continue
+                    sec_major = int(sec_m.group(1))
+                    if sec_major not in known_article_nums:
+                        orphan_majors[sec_major].append(sec)
+                if orphan_majors:
+                    # Sort by text position for span calculation
+                    sorted_orphans = sorted(
+                        orphan_majors.items(),
+                        key=lambda kv: min(s["char_start"] for s in kv[1]),
+                    )
+                    for major, secs in sorted_orphans:
+                        start = min(s["char_start"] for s in secs)
+                        end = max(s.get("char_end", s["char_start"]) for s in secs)
+                        if end <= start:
+                            end = len(self._text)
+                        for sec in secs:
+                            sec["article_num"] = major
+                        raw_articles.append({
+                            "num": major,
+                            "label": _int_to_roman(major) or str(major),
+                            "title": "",
+                            "char_start": start,
+                            "char_end": end,
+                            "is_synthetic": True,
+                        })
+                    # Re-sort articles by char_start after adding synthetics
+                    raw_articles.sort(key=lambda a: a["char_start"])
+
         elif raw_articles:
             # Block-1.1 Fix F: synthesize one section per article when articles
             # are detected but no sub-sections found. Common in SECTION_TOPLEVEL
@@ -1328,6 +1374,9 @@ class DocOutline:
         Only called when _find_article_matches() returns zero results.
         Matches patterns like "SECTION 1" / "SECTION 14" / "SECTION I" / "SECTION IV"
         with optional heading.
+
+        P6-fix 1: Falls back to title-case ``_SECTION_TOPLEVEL_TITLE_RE`` when
+        the ALL-CAPS regex returns zero matches.
         """
         matches: list[dict[str, Any]] = []
         for m in _SECTION_TOPLEVEL_RE.finditer(self._text):
@@ -1358,6 +1407,37 @@ class DocOutline:
                 "title": title,
                 "char_start": m.start(),
             })
+
+        # P6-fix 1: fallback to title-case "Section N" when ALL-CAPS found nothing.
+        if not matches:
+            for m in _SECTION_TOPLEVEL_TITLE_RE.finditer(self._text):
+                if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
+                    continue
+                label = m.group(1).strip()
+                num = _roman_to_int(label.upper())
+                if num is None:
+                    try:
+                        num = int(label)
+                    except ValueError:
+                        continue
+                if num > 50:
+                    continue
+                # Guard: skip if this looks like a sub-section "Section 1.01"
+                # (shouldn't match the regex, but belt-and-suspenders)
+                if "." in label:
+                    continue
+
+                title = (m.group(2) or "").strip().rstrip(".")
+                if title:
+                    title = self._clean_title_text(title)
+
+                matches.append({
+                    "num": num,
+                    "label": label,
+                    "title": title,
+                    "char_start": m.start(),
+                })
+
         return matches
 
     def _find_part_chapter_matches(self) -> list[dict[str, Any]]:
@@ -1383,6 +1463,21 @@ class DocOutline:
                     except ValueError:
                         continue
                 if num > 25:
+                    continue
+
+                # P6-fix 2: reject citation false positives like
+                # "Chapter V of the Act" / "Chapter 11 of the Bankruptcy Code".
+                after_text = self._text[m.end():m.end() + 60]
+                if re.match(
+                    r"\s+of\s+(?:the\s+)?"
+                    r"(?:Act|Agreement|Bankruptcy\s+Code|UCC"
+                    r"|Uniform\s+Commercial\s+Code"
+                    r"|Internal\s+Revenue\s+Code|IRC"
+                    r"|Code|Statute|Law|Regulation"
+                    r"|Indenture|Treaty|Constitution)\b",
+                    after_text,
+                    re.IGNORECASE,
+                ):
                     continue
 
                 title = self._extract_article_title(m.end())
@@ -2112,19 +2207,24 @@ class DocOutline:
         which case it replaces it).
 
         Returns: the filtered section list, sorted by char_start.
+
+        P6-fix 3: always group by the section's major number (part before the
+        dot) rather than by article_num.  This prevents orphan sections
+        (e.g., 10.01 char-range-assigned to article 9) from being dropped as
+        non-monotonic relative to article 9's own sections (9.01, 9.02).
         """
-        # Group by article_num.  When article_num is 0 (no article context),
-        # use the major number (part before the dot) as a proxy so that
-        # sections 1.01, 1.02, 2.01, 2.02 are validated independently.
+        # Group by major number from the section number itself.
+        # This is more correct than grouping by article_num because a section
+        # may be char-range-assigned to the wrong article when its article is
+        # missing (orphan sections). Using major number ensures sections
+        # 10.01, 10.02 are validated independently from 9.01, 9.02.
         by_article: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for s in sections:
-            art = s["article_num"]
-            if art == 0:
-                parts = s["number"].split(".")
-                try:
-                    art = int(parts[0])
-                except ValueError:
-                    pass
+            parts = s["number"].split(".")
+            try:
+                art = int(parts[0])
+            except ValueError:
+                art = s["article_num"]
             by_article[art].append(s)
 
         validated: list[dict[str, Any]] = []
