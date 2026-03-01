@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Enumerate every structural anomaly from corpus.duckdb into the anomaly ledger.
 
-For each of the 11 metrics (clause_sibling_gap, section_without_clauses,
+For each of the 15 metrics (clause_sibling_gap, section_without_clauses,
 article_numbering_gap, article_without_sections, alpha_not_starting_at_a,
 heading_bleed, bad_borrower, missing_borrower, borrower_no_suffix,
-missing_facility, missing_ebitda), generates one row per anomaly instance
-with a stable fingerprint for cross-rebuild reconciliation.
+missing_facility, missing_ebitda, bad_admin_agent, missing_admin_agent,
+missing_borrower_counsel, missing_agent_counsel), generates one row per
+anomaly instance with a stable fingerprint for cross-rebuild reconciliation.
 
 Modes:
   --enumerate  (default) Fresh population — enumerate all anomalies, insert into ledger
@@ -717,6 +718,173 @@ def _enumerate_missing_ebitda(
     return anomalies
 
 
+def _enumerate_bad_admin_agent(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate documents where the admin_agent name matches bad patterns.
+
+    Catches:
+    - Length <= 2 chars
+    - Contains contextual words (borrower, between, dated, as of, among)
+    - Contains wrong-party role descriptors (lender, guarantor)
+    - Is a noise word (the, each, collectively, S, a)
+    """
+    print("  Enumerating bad_admin_agent anomalies...", file=sys.stderr)
+
+    rows = corpus.execute("""
+        SELECT doc_id, admin_agent
+        FROM documents
+        WHERE admin_agent IS NOT NULL AND admin_agent != ''
+        AND (
+            LENGTH(admin_agent) <= 2
+            OR LOWER(admin_agent) LIKE '%borrower%'
+            OR LOWER(admin_agent) LIKE '%between%'
+            OR LOWER(admin_agent) LIKE '%dated%'
+            OR LOWER(admin_agent) LIKE '%as of%'
+            OR LOWER(admin_agent) LIKE '%among%'
+            OR LOWER(admin_agent) LIKE '%guarantor%'
+            OR LOWER(admin_agent) IN ('the', 'each', 'collectively', 's', 'a')
+        )
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for doc_id, admin_agent in rows:
+        fp = f"{doc_id}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("bad_admin_agent", fp),
+            "fingerprint": fp,
+            "metric_type": "bad_admin_agent",
+            "doc_id": doc_id,
+            "section_number": None,
+            "clause_id": None,
+            "article_num": None,
+            "parent_id": None,
+            "level_type": None,
+            "gap_size": None,
+            "expected_ordinal": None,
+            "actual_ordinal": None,
+            "label": None,
+            "context_text": _truncate(admin_agent),
+        })
+
+    print(f"    Found {len(anomalies):,} bad_admin_agent anomalies", file=sys.stderr)
+    return anomalies
+
+
+def _enumerate_missing_admin_agent(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate documents where admin_agent is NULL or empty."""
+    print("  Enumerating missing_admin_agent anomalies...", file=sys.stderr)
+
+    rows = corpus.execute("""
+        SELECT doc_id
+        FROM documents
+        WHERE admin_agent IS NULL
+           OR admin_agent = ''
+           OR TRIM(admin_agent) = ''
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for (doc_id,) in rows:
+        fp = f"{doc_id}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("missing_admin_agent", fp),
+            "fingerprint": fp,
+            "metric_type": "missing_admin_agent",
+            "doc_id": doc_id,
+            "section_number": None,
+            "clause_id": None,
+            "article_num": None,
+            "parent_id": None,
+            "level_type": None,
+            "gap_size": None,
+            "expected_ordinal": None,
+            "actual_ordinal": None,
+            "label": None,
+            "context_text": None,
+        })
+
+    print(f"    Found {len(anomalies):,} missing_admin_agent anomalies", file=sys.stderr)
+    return anomalies
+
+
+def _enumerate_missing_borrower_counsel(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate documents where borrower_counsel is NULL or empty."""
+    print("  Enumerating missing_borrower_counsel anomalies...", file=sys.stderr)
+
+    rows = corpus.execute("""
+        SELECT doc_id
+        FROM documents
+        WHERE borrower_counsel IS NULL
+           OR borrower_counsel = ''
+           OR TRIM(borrower_counsel) = ''
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for (doc_id,) in rows:
+        fp = f"{doc_id}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("missing_borrower_counsel", fp),
+            "fingerprint": fp,
+            "metric_type": "missing_borrower_counsel",
+            "doc_id": doc_id,
+            "section_number": None,
+            "clause_id": None,
+            "article_num": None,
+            "parent_id": None,
+            "level_type": None,
+            "gap_size": None,
+            "expected_ordinal": None,
+            "actual_ordinal": None,
+            "label": None,
+            "context_text": None,
+        })
+
+    print(f"    Found {len(anomalies):,} missing_borrower_counsel anomalies", file=sys.stderr)
+    return anomalies
+
+
+def _enumerate_missing_agent_counsel(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate documents where agent_counsel is NULL or empty."""
+    print("  Enumerating missing_agent_counsel anomalies...", file=sys.stderr)
+
+    rows = corpus.execute("""
+        SELECT doc_id
+        FROM documents
+        WHERE agent_counsel IS NULL
+           OR agent_counsel = ''
+           OR TRIM(agent_counsel) = ''
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for (doc_id,) in rows:
+        fp = f"{doc_id}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("missing_agent_counsel", fp),
+            "fingerprint": fp,
+            "metric_type": "missing_agent_counsel",
+            "doc_id": doc_id,
+            "section_number": None,
+            "clause_id": None,
+            "article_num": None,
+            "parent_id": None,
+            "level_type": None,
+            "gap_size": None,
+            "expected_ordinal": None,
+            "actual_ordinal": None,
+            "label": None,
+            "context_text": None,
+        })
+
+    print(f"    Found {len(anomalies):,} missing_agent_counsel anomalies", file=sys.stderr)
+    return anomalies
+
+
 def _enumerate_all_anomalies(
     corpus: duckdb.DuckDBPyConnection,
 ) -> list[AnomalyRow]:
@@ -733,6 +901,10 @@ def _enumerate_all_anomalies(
     all_anomalies.extend(_enumerate_borrower_no_suffix(corpus))
     all_anomalies.extend(_enumerate_missing_facility(corpus))
     all_anomalies.extend(_enumerate_missing_ebitda(corpus))
+    all_anomalies.extend(_enumerate_bad_admin_agent(corpus))
+    all_anomalies.extend(_enumerate_missing_admin_agent(corpus))
+    all_anomalies.extend(_enumerate_missing_borrower_counsel(corpus))
+    all_anomalies.extend(_enumerate_missing_agent_counsel(corpus))
     return all_anomalies
 
 
@@ -813,6 +985,10 @@ METRIC_TYPES = [
     "borrower_no_suffix",
     "missing_facility",
     "missing_ebitda",
+    "bad_admin_agent",
+    "missing_admin_agent",
+    "missing_borrower_counsel",
+    "missing_agent_counsel",
 ]
 
 

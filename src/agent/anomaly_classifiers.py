@@ -1284,6 +1284,89 @@ class L12NoEbitdaLegitClassifier:
         )
 
 
+# ── Classifiers for bad_admin_agent (priority 290) ─────────────────
+
+
+class P9AdminAgentNoiseClassifier:
+    """Admin agent name is noise or contains wrong-party identifiers."""
+
+    rule_id = "P9_admin_agent_noise"
+    priority = 290
+    metric_type = "bad_admin_agent"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = (anomaly.get("context_text") or "").strip()
+        if not ctx:
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P9",
+            confidence=0.90,
+            rationale=f"Admin agent name is noise or wrong party: {ctx[:50]}",
+        )
+
+
+# ── Classifiers for missing_admin_agent (priority 295) ─────────────
+
+
+class L13MissingAdminAgentClassifier:
+    """Missing admin agent — many docs legitimately have no named admin agent."""
+
+    rule_id = "L13_missing_admin_agent"
+    priority = 295
+    metric_type = "missing_admin_agent"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L13",
+            confidence=0.70,
+            rationale="Admin agent not found — may be unnamed or use different terminology",
+        )
+
+
+# ── Classifiers for missing_borrower_counsel (priority 300) ────────
+
+
+class L14MissingBorrowerCounselClassifier:
+    """Missing borrower counsel — many CAs don't name borrower's counsel in conditions precedent."""
+
+    rule_id = "L14_missing_borrower_counsel"
+    priority = 300
+    metric_type = "missing_borrower_counsel"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L14",
+            confidence=0.65,
+            rationale="Borrower counsel not found in conditions precedent — may not be named or uses different format",
+        )
+
+
+# ── Classifiers for missing_agent_counsel (priority 305) ───────────
+
+
+class L15MissingAgentCounselClassifier:
+    """Missing agent counsel — many CAs don't include 'with a copy to' for agent's counsel."""
+
+    rule_id = "L15_missing_agent_counsel"
+    priority = 305
+    metric_type = "missing_agent_counsel"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L15",
+            confidence=0.65,
+            rationale="Agent counsel not found in notice section — may not be named or uses different format",
+        )
+
+
 # ── Registry ─────────────────────────────────────────────────────────
 
 def get_classifiers(
@@ -1348,6 +1431,14 @@ def get_classifiers(
         L11NoFacilityLegitClassifier(),
         # ── missing_ebitda classifiers (priority 280) ──
         L12NoEbitdaLegitClassifier(),
+        # ── bad_admin_agent classifiers (priority 290) ──
+        P9AdminAgentNoiseClassifier(),
+        # ── missing_admin_agent classifiers (priority 295) ──
+        L13MissingAdminAgentClassifier(),
+        # ── missing_borrower_counsel classifiers (priority 300) ──
+        L14MissingBorrowerCounselClassifier(),
+        # ── missing_agent_counsel classifiers (priority 305) ──
+        L15MissingAgentCounselClassifier(),
     ]
     # Sort by priority (stable sort preserves declaration order for ties)
     classifiers.sort(key=lambda c: c.priority)
