@@ -122,6 +122,17 @@ _HIGH_LETTER_CONNECTOR_RE = re.compile(
 )
 _HIGH_LETTER_PUNCT_RE = re.compile(r"(?:,|;)\s*$")
 
+# P3a: proviso/exception keyword detection for inline enumeration rejection.
+# Matches "provided that", "except that/as/to the extent", "subject to",
+# "on [the] condition that", "unless", "notwithstanding" at the end of a
+# lookback window (trailing whitespace already stripped by caller).
+_PROVISO_CONTEXT_RE = re.compile(
+    r"(?:provided\s*,?\s*that|except\s+(?:that|as|to\s+the\s+extent)"
+    r"|subject\s+to|on\s+(?:the\s+)?condition\s+that"
+    r"|unless|notwithstanding)\s*$",
+    re.IGNORECASE,
+)
+
 # ---------------------------------------------------------------------------
 # Data types
 # ---------------------------------------------------------------------------
@@ -187,6 +198,7 @@ class _MutableNode:
     is_anchored: bool
     indentation_score: float
     match_end_local: int  # end of match in local (non-offset) coords
+    _proviso_xref: bool = False  # P3a: tagged when xref due to proviso context
 
 
 # ---------------------------------------------------------------------------
@@ -454,6 +466,20 @@ def _looks_like_inline_high_letter_continuation(
     return has_word_connector or has_punctuation_connector
 
 
+def _is_proviso_context(text: str, pos: int) -> bool:
+    """Check if an enumerator at *pos* follows a proviso/exception keyword.
+
+    Detects patterns like ``provided that (x)``, ``except that (a)``,
+    ``subject to (i)`` using a 200-char lookback.  The lookback is
+    normalised (whitespace collapsed) and tested against
+    ``_PROVISO_CONTEXT_RE``.
+    """
+    lookback_start = max(0, pos - 200)
+    lookback = text[lookback_start:pos]
+    normalized = re.sub(r"\s+", " ", lookback).rstrip()
+    return bool(_PROVISO_CONTEXT_RE.search(normalized))
+
+
 # ---------------------------------------------------------------------------
 # Header extraction
 # ---------------------------------------------------------------------------
@@ -681,6 +707,40 @@ def _build_tree(
                         else primary_root_alpha.id
                     )
 
+        # P3a: proviso context detection — reject inline proviso enumerators.
+        # Covers high-letter labels (t-z, ordinal >= 20) in proviso context
+        # that the existing high-letter block may have missed, AND low-letter
+        # labels like (a)/(b)/(c) following "except that", "subject to", etc.
+        #
+        # Two detection paths:
+        #   1. Direct proviso keyword in 200-char lookback.
+        #   2. Continuation: a preceding unanchored alpha sibling was already
+        #      tagged as proviso-xref, so this label is part of the same
+        #      inline enumeration (e.g., "except that (a)..., (b)..., (c)...").
+        is_proviso = False
+        if chosen.level_type == "alpha" and not xref:
+            is_proviso = _is_proviso_context(text, chosen.position)
+            # Continuation check: any prior root-alpha node marked proviso-xref?
+            if not is_proviso and not chosen.is_anchored:
+                for prev in reversed(nodes):
+                    if prev.level_type != "alpha" or prev.depth != depth:
+                        continue
+                    if getattr(prev, "_proviso_xref", False):
+                        is_proviso = True
+                        break
+                    # Stop if we hit an anchored structural node — different run
+                    if prev.is_anchored and not prev.is_xref:
+                        break
+            if is_proviso:
+                if chosen.ordinal >= 20:
+                    # High-letter in proviso — always xref + inline penalty
+                    xref = True
+                    is_inline_high_letter_continuation = True
+                elif not chosen.is_anchored:
+                    # Low-letter in proviso — xref only when not at line start
+                    # (anchored labels are more likely genuine structure)
+                    xref = True
+
         # Pop stack until we find a node with depth < current depth
         while stack and stack[-1][0] >= depth:
             stack.pop()
@@ -717,6 +777,10 @@ def _build_tree(
             indentation_score=indent_score,
             match_end_local=chosen.match_end,
         )
+
+        # P3a: tag node for proviso-continuation propagation
+        if is_proviso and xref:
+            node._proviso_xref = True
 
         # Register as child of parent
         if parent_id and parent_id in node_map:

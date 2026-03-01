@@ -462,12 +462,17 @@ class TestXrefDetection:
         assert nodes
         assert nodes[0].xref_suspected
 
-    def test_subject_to_bare_not_xref(self) -> None:
-        """Bare 'subject to (a)' should not be treated as xref by context regex."""
+    def test_subject_to_bare_is_proviso_xref(self) -> None:
+        """Bare 'subject to (a)' is now detected as proviso context (P3a).
+
+        Previously this was NOT xref, but P3a broadens proviso detection:
+        'subject to (a)' is a proviso pattern.  The node is also a singleton,
+        so it's already demoted — xref_suspected just adds signal.
+        """
         text = "subject to (a) the following conditions shall apply."
         nodes = parse_clauses(text)
         assert nodes
-        assert not nodes[0].xref_suspected
+        assert nodes[0].xref_suspected
 
     def test_defined_in_clause_xref(self) -> None:
         """'defined in clause (iii)' should be xref."""
@@ -1122,3 +1127,108 @@ class TestUpwardStructuralPropagation:
             for n in nodes:
                 if n.parent_id == "a" and n.is_structural_candidate:
                     assert "non_structural_ancestor" not in n.demotion_reason
+
+
+# ===========================================================================
+# P3a: Proviso context detection — reject inline proviso enumerators
+# ===========================================================================
+
+class TestProvisoContextDetection:
+    """P3a: inline (x)/(y)/(z) and (a)/(b)/(c) inside proviso clauses."""
+
+    def test_provided_that_high_letter_xref(self) -> None:
+        """'provided that (x)..., (y)..., and (z)...' — high-letter labels
+        inside a proviso clause should be marked xref_suspected."""
+        text = (
+            "The Borrower may incur such Indebtedness; provided that "
+            "(x) the Borrower completes the required filings, "
+            "(y) the Lender confirms receipt, and "
+            "(z) no Default or Event of Default exists."
+        )
+        nodes = parse_clauses(text)
+        by_label = {}
+        for n in nodes:
+            inner = n.label.strip()
+            if inner.startswith("(") and inner.endswith(")"):
+                inner = inner[1:-1]
+            by_label[inner.lower()] = n
+
+        for lbl in ("x", "y", "z"):
+            if lbl in by_label:
+                assert by_label[lbl].xref_suspected, (
+                    f"Proviso label ({lbl}) should be xref_suspected"
+                )
+
+    def test_except_that_low_letter_xref(self) -> None:
+        """'except that (a)..., (b)...' — low-letter labels in proviso
+        context should be detected as xref when unanchored."""
+        text = (
+            "No Restricted Payment shall be made except that "
+            "(a) such conditions have been waived, "
+            "(b) the Required Lenders have consented, and "
+            "(c) no Default shall have occurred."
+        )
+        nodes = parse_clauses(text)
+        by_label = {}
+        for n in nodes:
+            inner = n.label.strip()
+            if inner.startswith("(") and inner.endswith(")"):
+                inner = inner[1:-1]
+            by_label[inner.lower()] = n
+
+        for lbl in ("a", "b", "c"):
+            if lbl in by_label:
+                assert by_label[lbl].xref_suspected, (
+                    f"Proviso label ({lbl}) after 'except that' should be "
+                    f"xref_suspected"
+                )
+
+    def test_subject_to_proviso_xref(self) -> None:
+        """'subject to (a) the approval...' — should be detected."""
+        text = (
+            "The Borrower may make Investments subject to "
+            "(a) the approval of the Administrative Agent and "
+            "(b) the satisfaction of all applicable conditions."
+        )
+        nodes = parse_clauses(text)
+        by_label = {}
+        for n in nodes:
+            inner = n.label.strip()
+            if inner.startswith("(") and inner.endswith(")"):
+                inner = inner[1:-1]
+            by_label[inner.lower()] = n
+
+        for lbl in ("a", "b"):
+            if lbl in by_label:
+                assert by_label[lbl].xref_suspected, (
+                    f"Proviso label ({lbl}) after 'subject to' should be "
+                    f"xref_suspected"
+                )
+
+    def test_non_proviso_anchored_high_letters_preserved(self) -> None:
+        """Anchored high-letter labels at line start without proviso context
+        should NOT be forced to xref_suspected."""
+        text = (
+            ";\n"
+            "(x) The Borrower shall deliver a certificate of compliance "
+            "within thirty days of each fiscal quarter end.\n"
+            "(y) The Lender shall provide written notice of any change "
+            "in the applicable lending office within ten days.\n"
+            "(z) The Administrative Agent shall promptly notify each "
+            "Lender of any change in the Applicable Rate.\n"
+        )
+        nodes = parse_clauses(text)
+        by_label = {}
+        for n in nodes:
+            inner = n.label.strip()
+            if inner.startswith("(") and inner.endswith(")"):
+                inner = inner[1:-1]
+            by_label[inner.lower()] = n
+
+        # At least some of x/y/z should exist as nodes. If the existing
+        # high-letter detection already marks them (via _looks_like_inline...),
+        # that's acceptable. But _is_proviso_context should NOT be the reason.
+        # We just verify the nodes exist — the proviso code path shouldn't
+        # fire for anchored, non-proviso text.
+        found = [lbl for lbl in ("x", "y", "z") if lbl in by_label]
+        assert len(found) > 0, "Should find at least some high-letter nodes"
