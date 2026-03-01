@@ -135,6 +135,97 @@ class TestExtractFacilitySizes:
         assert isinstance(result, dict)
         # May have facility_size_mm = None or 0
 
+    def test_facility_from_definitions(self) -> None:
+        """Test Tier 0: facility extraction from commitment definitions."""
+        from types import SimpleNamespace
+
+        mock_defs = [
+            SimpleNamespace(
+                term="Revolving Commitment",
+                definition_text=(
+                    "means, as to any Revolving Lender, the obligation of such Revolving Lender "
+                    "to make Revolving Loans. The aggregate Dollar Amount of all Revolving "
+                    "Commitments on the Closing Date is $250,000,000."
+                ),
+            ),
+            SimpleNamespace(
+                term="Term Loan Commitment",
+                definition_text=(
+                    "means the obligation of each Term Lender to make Term Loans. "
+                    "The aggregate amount of the Term Loan Commitments on the Closing Date "
+                    "is $100,000,000."
+                ),
+            ),
+            SimpleNamespace(
+                term="Swingline Commitment",
+                definition_text="means $25,000,000.",
+            ),
+        ]
+        result = extract_facility_sizes("no dollar amounts in preamble", definitions=mock_defs)
+        assert result["facility_size_mm"] == 350.0  # 250 + 100, NOT including swingline
+        assert result["facility_confidence"] == "medium"
+        assert len(result["facility_tranches"]) == 2
+
+    def test_facility_from_aggregate_definition(self) -> None:
+        """Test that Aggregate Commitments definition takes priority."""
+        from types import SimpleNamespace
+
+        mock_defs = [
+            SimpleNamespace(
+                term="Aggregate Commitments",
+                definition_text=(
+                    "the aggregate amount of all Commitments. As of the Closing Date, "
+                    "the Aggregate Commitments is $500,000,000."
+                ),
+            ),
+            SimpleNamespace(
+                term="Revolving Commitment",
+                definition_text=(
+                    "The aggregate Revolving Commitments on the Closing Date is $300,000,000."
+                ),
+            ),
+        ]
+        result = extract_facility_sizes("no dollar amounts", definitions=mock_defs)
+        assert result["facility_size_mm"] == 500.0  # Uses aggregate, not individual
+
+    def test_facility_definitions_none_fallback(self) -> None:
+        """Test that definitions=None falls back to preamble-based extraction."""
+        text = "The aggregate principal amount of the Commitments is $500,000,000."
+        result = extract_facility_sizes(text, definitions=None)
+        assert isinstance(result, dict)
+        assert "facility_size_mm" in result
+
+    def test_facility_definitions_sublimit_excluded(self) -> None:
+        """Test that sublimit terms (L/C, Swingline) are excluded from sum."""
+        from types import SimpleNamespace
+
+        mock_defs = [
+            SimpleNamespace(
+                term="Commitment",
+                definition_text=(
+                    "means the obligation of each Lender. "
+                    "The aggregate amount of the Commitments on the Closing Date "
+                    "is $400,000,000."
+                ),
+            ),
+            SimpleNamespace(
+                term="Swingline Commitment",
+                definition_text=(
+                    "means the obligation of the Swingline Lender. "
+                    "The Swingline Commitment is $25,000,000."
+                ),
+            ),
+            SimpleNamespace(
+                term="L/C Commitment",
+                definition_text=(
+                    "means the obligation of the L/C Issuer. "
+                    "The L/C Commitment is $50,000,000."
+                ),
+            ),
+        ]
+        result = extract_facility_sizes("no preamble amounts", definitions=mock_defs)
+        assert result["facility_size_mm"] == 400.0  # Only the main commitment
+
 
 # ── extract_effective_date ───────────────────────────────────────────
 # Returns dict: {"closing_date": str | None, "closing_date_raw": str | None}

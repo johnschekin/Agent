@@ -483,11 +483,18 @@ _FACILITY_TRANCHE: re.Pattern[str] = re.compile(
 # ---------------------------------------------------------------------------
 
 
-def extract_facility_sizes(text: str) -> dict[str, Any]:
+def extract_facility_sizes(
+    text: str,
+    definitions: list[Any] | None = None,
+) -> dict[str, Any]:
     """Extract facility size(s) from the title page and recitals.
 
     Searches the first 15K characters (title page + preamble) where
-    facility amounts are typically stated.
+    facility amounts are typically stated.  When *definitions* are
+    provided (list of objects with ``.term`` and ``.definition_text``
+    attributes), a Tier 0 definitions-based extraction is attempted
+    first, which can recover facility sizes from commitment-type
+    defined terms.
 
     Returns dict with:
         facility_size_mm: Total facility size in millions (float or None)
@@ -497,6 +504,132 @@ def extract_facility_sizes(text: str) -> dict[str, Any]:
     preamble: str = text[:15000]
 
     tranches: list[tuple[float, str]] = []
+
+    # ------------------------------------------------------------------
+    # Tier 0: Definitions-based extraction from commitment-type defined
+    # terms.  Many credit agreements state the aggregate or per-tranche
+    # commitment amounts inside the "Definitions" article rather than on
+    # the title page.  This tier runs first and returns early when it
+    # finds amounts so that the existing Tier 1/2 logic serves as a
+    # fallback only.
+    # ------------------------------------------------------------------
+    defn_aggregate: float | None = None
+    defn_tranches: list[tuple[float, str]] = []
+
+    if definitions:
+        # Aggregate terms — these directly state the TOTAL facility size
+        _AGGREGATE_TERMS = {
+            'aggregate commitments', 'aggregate revolving commitments',
+            'aggregate commitment', 'aggregate revolving commitment',
+            'total commitment', 'total commitments',
+            'total revolving commitments',
+        }
+        # Facility-level terms — individual tranches that should be summed
+        _FACILITY_TERMS = {
+            'revolving commitment', 'revolving credit commitment',
+            'revolving loan commitment', 'term loan commitment',
+            'term commitment', 'initial term loan commitment',
+            'initial term commitment', 'delayed draw term loan commitment',
+            'term a commitment', 'term b commitment', 'term c commitment',
+            'term a loan commitment', 'term b loan commitment',
+            'commitment', 'commitments',
+            'dollar commitment', 'multicurrency commitment',
+        }
+        # Sublimit terms — these are WITHIN the revolving, NOT additive
+        _SUBLIMIT_TERMS = {
+            'swingline commitment', 'swing line commitment',
+            'l/c commitment', 'lc commitment', 'letter of credit commitment',
+            'commitment fee', 'commitment fee rate', 'commitment increase',
+            'commitment percentage', 'commitment schedule',
+            'incremental commitment', 'incremental commitments',
+            'incremental term loan commitment', 'incremental revolving commitment',
+            'available revolving commitment', 'unfunded commitment',
+            'replacement revolving facility commitments',
+            'revolving commitment percentage', 'revolving commitment period',
+            'additional commitment lender',
+        }
+
+        # Extract amounts from commitment definitions
+        _DEFN_AMOUNT_RE = re.compile(
+            r'(?:aggregate|initial|total|original)?\s*'
+            r'(?:Dollar\s+)?(?:Amount\s+)?'
+            r'(?:of\s+(?:all\s+)?(?:the\s+)?(?:\w+\s+)?)?'
+            r'(?:Commitments?|Commitment)\s+'
+            r'(?:of\s+all\s+(?:of\s+)?(?:the\s+)?(?:\w+\s+)?)?'
+            r'(?:on|as\s+of|in\s+effect\s+on)\s+the\s+'
+            r'(?:\w+\s+){0,3}?Date\s+'
+            r'(?:is|are|shall\s+be|equals?|was)\s+'
+            r'\$\s*([0-9][0-9,. ]*(?:\s*(?:million|billion))?)',
+            re.IGNORECASE,
+        )
+        # Simpler fallback: "shall equal $X" or "is $X" at end of definition
+        _DEFN_AMOUNT_SIMPLE = re.compile(
+            r'(?:shall\s+equal|equals?|is|are|shall\s+be)\s+'
+            r'\$\s*([0-9][0-9,. ]*(?:\s*(?:million|billion))?)',
+            re.IGNORECASE,
+        )
+
+        for defn in definitions:
+            term_lower = defn.term.lower()
+
+            # Skip sublimit terms
+            if term_lower in _SUBLIMIT_TERMS:
+                continue
+
+            # Check aggregate terms first
+            is_aggregate = term_lower in _AGGREGATE_TERMS
+            is_facility = term_lower in _FACILITY_TERMS
+
+            if not is_aggregate and not is_facility:
+                continue
+
+            # Try to extract dollar amount from definition text
+            defn_text = defn.definition_text
+            amt: float | None = None
+
+            # Try detailed pattern first
+            m = _DEFN_AMOUNT_RE.search(defn_text)
+            if m:
+                amt = _parse_dollar_amount(m.group(1))
+
+            # Fallback: find last dollar amount in the definition
+            if amt is None:
+                # Find ALL dollar amounts in the definition
+                all_amounts = list(_DEFN_AMOUNT_SIMPLE.finditer(defn_text))
+                if all_amounts:
+                    # Use the LAST match (typically the aggregate/closing amount)
+                    last_match = all_amounts[-1]
+                    amt = _parse_dollar_amount(last_match.group(1))
+
+            if amt is not None and 1.0 <= amt <= 100_000.0:
+                if is_aggregate:
+                    defn_aggregate = amt
+                elif is_facility:
+                    defn_tranches.append((amt, defn.term))
+
+        # If we got an aggregate from definitions, use it
+        if defn_aggregate is not None:
+            return {
+                "facility_size_mm": defn_aggregate,
+                "facility_confidence": "medium",
+                "facility_tranches": defn_tranches if defn_tranches else [],
+            }
+
+        # If we got facility-level tranches, sum unique amounts
+        if defn_tranches:
+            seen_amts: set[float] = set()
+            unique_tranches: list[tuple[float, str]] = []
+            for amt_val, label in defn_tranches:
+                if amt_val not in seen_amts:
+                    seen_amts.add(amt_val)
+                    unique_tranches.append((amt_val, label))
+            total = sum(t[0] for t in unique_tranches)
+            if 1.0 <= total <= 100_000.0:
+                return {
+                    "facility_size_mm": round(total, 2),
+                    "facility_confidence": "low" if len(unique_tranches) == 1 else "medium",
+                    "facility_tranches": unique_tranches,
+                }
 
     # Tier 1: Aggregate commitment
     aggregate_amount: float | None = None

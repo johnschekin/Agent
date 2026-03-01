@@ -466,7 +466,7 @@ def process_document_text(
         borrower = company_name
 
     admin_agent = extract_admin_agent(normalized_text)
-    facility_sizes = extract_facility_sizes(normalized_text)
+    facility_sizes = extract_facility_sizes(normalized_text, definitions=definitions)
     facility_size_mm = facility_sizes.get("facility_size_mm") if facility_sizes else None
     facility_confidence = (
         facility_sizes.get("facility_confidence", "none") if facility_sizes else "none"
