@@ -230,6 +230,16 @@ _BOILERPLATE_MARKERS = frozenset({
     "VOIDABLE", "RATABLY", "REGARDLESS", "ELSEWHERE",
 })
 
+# Body-language signal detection for heading bleed truncation.
+# When a section heading captures body text (e.g., "Separateness Each Borrower
+# shall conduct..."), detect the signal word and truncate before the clause.
+_HEADING_BODY_SIGNAL_RE = re.compile(r"\b(shall|means|herein)\b", re.I)
+_HEADING_BODY_STARTERS = frozenset({
+    "the", "each", "no", "any", "all", "such", "neither",
+    "a", "an", "if", "when", "for", "this", "these",
+    "there", "it", "its", "every", "holdings",
+})
+
 # R6-fix F14: detect exhibit/schedule/signature boundaries that follow the
 # last article. The last article/section should NOT extend into these regions.
 _EXHIBIT_BOUNDARY_RE = re.compile(
@@ -2007,6 +2017,28 @@ class DocOutline:
             heading = heading[:period_pos].strip()
             break
         heading = heading.rstrip(".")
+
+        # Body-language signal truncation: detect when body text leaked into
+        # the heading.  E.g., "Separateness Each Borrower shall conduct..."
+        # should become just "Separateness".  Look for "shall"/"means"/"herein"
+        # and truncate before the clause that precedes them.
+        signal_m = _HEADING_BODY_SIGNAL_RE.search(heading)
+        if signal_m and signal_m.start() > 0:
+            idx = signal_m.start()
+            # Walk backward from signal to find a body-starter word
+            pre = heading[:idx]
+            words = pre.split()
+            truncate_at = None
+            for i in range(len(words) - 1, 0, -1):
+                if words[i].lower().rstrip(".,;:") in _HEADING_BODY_STARTERS:
+                    truncate_at = i
+                    break
+            if truncate_at is not None and truncate_at >= 1:
+                heading = " ".join(words[:truncate_at]).rstrip(" .,;:")
+            else:
+                # No body-starter found; truncate at the signal word
+                heading = pre.rstrip(" .,;:")
+
         if len(heading) > 120:
             heading = heading[:120].strip()
         # R2-fix: reject headings that are body text (>15 words)
