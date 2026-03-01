@@ -164,6 +164,7 @@ def _enumerate_clause_sibling_gaps(
                c.label, c.span_start, c.clause_id,
                LEFT(COALESCE(c.clause_text, ''), 200) AS context_snippet
         FROM clauses c
+        WHERE c.is_structural = true
         ORDER BY c.doc_id, c.section_number, c.parent_id, c.level_type, c.span_start
     """).fetchall()
 
@@ -254,6 +255,7 @@ def _enumerate_sections_without_clauses(
         FROM sections s
         LEFT JOIN (
             SELECT DISTINCT doc_id, section_number FROM clauses
+            WHERE is_structural = true
         ) c ON s.doc_id = c.doc_id AND s.section_number = c.section_number
         WHERE c.doc_id IS NULL
           AND LOWER(TRIM(s.heading)) NOT LIKE '%definition%'
@@ -406,7 +408,7 @@ _INSERT_COLS = [
 ]
 
 _INSERT_SQL = f"""
-    INSERT INTO anomaly_instances ({', '.join(_INSERT_COLS)})
+    INSERT OR IGNORE INTO anomaly_instances ({', '.join(_INSERT_COLS)})
     VALUES ({', '.join('?' for _ in _INSERT_COLS)})
 """
 
