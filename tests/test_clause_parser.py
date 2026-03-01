@@ -1515,3 +1515,120 @@ class TestBasketSectionDepthOverrides:
         assert overrides == {"roman": 1}, (
             f"Basket section should override roman to depth 1, got {overrides}"
         )
+
+
+# ===========================================================================
+# P5-3: Level-skip collapse
+# ===========================================================================
+
+
+class TestLevelSkipCollapse:
+    """P5-3: When a document skips a nesting level (e.g., alpha depth 1
+    directly to caps depth 3 with no roman at depth 2), the parser should
+    collapse the depth to parent_depth + 1 to maintain contiguous depth.
+    """
+
+    def test_alpha_to_caps_collapses_to_depth_2(self) -> None:
+        """(a) at depth 1 -> (A) canonical depth 3 should collapse to depth 2."""
+        text = (
+            "(a) the Borrower shall deliver to the Administrative Agent:\n"
+            "(A) a certificate of the chief financial officer;\n"
+            "(B) a compliance certificate;\n"
+        )
+        nodes = parse_clauses(text)
+        structural = [n for n in nodes if n.is_structural_candidate]
+        node_a = next(
+            (n for n in structural if n.label.strip().strip("()") == "a"), None
+        )
+        node_A = next(
+            (n for n in structural if n.label.strip().strip("()") == "A"), None
+        )
+        assert node_a is not None, "Should find (a)"
+        assert node_A is not None, "Should find (A)"
+        assert node_a.depth == 1, f"(a) should be depth 1, got {node_a.depth}"
+        assert node_A.depth == 2, (
+            f"(A) should collapse from canonical depth 3 to depth 2, got {node_A.depth}"
+        )
+
+    def test_alpha_to_numeric_collapses_to_depth_2(self) -> None:
+        """(a) at depth 1 -> (1) canonical depth 4 should collapse to depth 2."""
+        text = (
+            "(a) the Borrower shall comply with the following:\n"
+            "(1) maintain a Consolidated Leverage Ratio;\n"
+            "(2) maintain a Consolidated Interest Coverage Ratio;\n"
+        )
+        nodes = parse_clauses(text)
+        structural = [n for n in nodes if n.is_structural_candidate]
+        node_a = next(
+            (n for n in structural if n.label.strip().strip("()") == "a"), None
+        )
+        node_1 = next(
+            (n for n in structural if n.label.strip().strip("()") == "1"), None
+        )
+        assert node_a is not None, "Should find (a)"
+        assert node_1 is not None, "Should find (1)"
+        assert node_a.depth == 1, f"(a) should be depth 1, got {node_a.depth}"
+        assert node_1.depth == 2, (
+            f"(1) should collapse from canonical depth 4 to depth 2, got {node_1.depth}"
+        )
+
+    def test_contiguous_nesting_no_collapse(self) -> None:
+        """(a) -> (i) -> (A) is contiguous (depths 1, 2, 3) — no collapse needed."""
+        text = (
+            "(a) the Borrower shall:\n"
+            "(i) deliver financial statements including:\n"
+            "(A) a balance sheet;\n"
+            "(B) an income statement;\n"
+        )
+        nodes = parse_clauses(text)
+        structural = [n for n in nodes if n.is_structural_candidate]
+        node_a = next(
+            (n for n in structural if n.label.strip().strip("()") == "a"), None
+        )
+        node_i = next(
+            (n for n in structural if n.label.strip().strip("()") == "i"
+             and n.level_type == "roman"),
+            None,
+        )
+        node_A = next(
+            (n for n in structural if n.label.strip().strip("()") == "A"), None
+        )
+        assert node_a is not None, "Should find (a)"
+        assert node_i is not None, "Should find (i) as roman"
+        assert node_A is not None, "Should find (A)"
+        assert node_a.depth == 1, f"(a) should be depth 1, got {node_a.depth}"
+        assert node_i.depth == 2, f"(i) should be depth 2, got {node_i.depth}"
+        assert node_A.depth == 3, (
+            f"(A) should be depth 3 (contiguous, no collapse), got {node_A.depth}"
+        )
+
+    def test_roman_to_numeric_collapses_to_depth_3(self) -> None:
+        """(a) -> (i) -> (1) — numeric canonical depth 4 under roman depth 2
+        should collapse to depth 3."""
+        text = (
+            "(a) the Borrower shall deliver:\n"
+            "(i) financial statements, including:\n"
+            "(1) audited annual statements;\n"
+            "(2) unaudited quarterly statements;\n"
+        )
+        nodes = parse_clauses(text)
+        structural = [n for n in nodes if n.is_structural_candidate]
+        node_a = next(
+            (n for n in structural if n.label.strip().strip("()") == "a"), None
+        )
+        node_i = next(
+            (n for n in structural if n.label.strip().strip("()") == "i"
+             and n.level_type == "roman"),
+            None,
+        )
+        node_1 = next(
+            (n for n in structural if n.label.strip().strip("()") == "1"), None
+        )
+        assert node_a is not None, "Should find (a)"
+        assert node_i is not None, "Should find (i) as roman"
+        assert node_1 is not None, "Should find (1)"
+        assert node_a.depth == 1, f"(a) should be depth 1, got {node_a.depth}"
+        assert node_i.depth == 2, f"(i) should be depth 2, got {node_i.depth}"
+        assert node_1.depth == 3, (
+            f"(1) should collapse from canonical depth 4 to depth 3, got {node_1.depth}"
+        )

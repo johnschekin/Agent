@@ -830,6 +830,15 @@ def _build_tree(
             chosen.level_type,
             CANONICAL_DEPTH.get(chosen.level_type, 1),
         )
+
+        # P5-3: Collapse level skips. If the canonical depth would skip levels
+        # (e.g., alpha at depth 1 -> caps at depth 3 with no roman at depth 2),
+        # collapse to parent_depth + 1 to maintain contiguous depth.
+        if stack:
+            parent_depth = stack[-1][0]
+            if depth > parent_depth + 1:
+                depth = parent_depth + 1
+
         lk = _label_key(chosen)
         xref = _is_xref(text, chosen.position, chosen.match_end)
         forced_parent_id = ""
