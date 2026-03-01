@@ -152,6 +152,14 @@ _XREF_DEFINITION_OF_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Task 10.6 Fix 1: xref proximity penalty — second-pass safety net.
+# If a "Section X.Y" (or similar) pattern appears within 20 chars before
+# the match position, apply a confidence penalty even if _is_xref() missed it.
+_XREF_PROXIMITY_RE = re.compile(
+    r"(?:Section|Clause|Paragraph|§|Sec\.)\s+[\d\w]+\.[\d\w]*",
+    re.IGNORECASE,
+)
+
 _RESERVED_SECTION_RE = re.compile(
     r"(?i)\b(?:reserved|intentionally\s+omitted|intentionally\s+left\s+blank)\b",
 )
@@ -1496,6 +1504,23 @@ def _compute_confidence(
         local_pos = n.span_start - global_offset
         if local_pos in _preamble_set and confidence >= 0.5:
             confidence = 0.45
+
+        # Task 10.6 Fix 1: Xref proximity penalty — second-pass safety net.
+        # If "Section X.Y" (or similar) appears within 20 chars before the
+        # match, penalise confidence even if _is_xref() didn't fire.  Uses
+        # the raw text, not the lookback-based patterns in _is_xref().
+        local_match_pos = n.span_start - global_offset
+        prox_start = max(0, local_match_pos - 20)
+        prox_window = text[prox_start:local_match_pos]
+        if _XREF_PROXIMITY_RE.search(prox_window):
+            confidence -= 0.15
+
+        # Task 10.6 Fix 2: xref-suspected demotion at borderline confidence.
+        # When _is_xref() flagged the label (even if other signals boosted
+        # it) and the resulting confidence is still borderline (< 0.60),
+        # cap at 0.45 (non-structural).
+        if n.is_xref and confidence < 0.60:
+            confidence = min(confidence, 0.45)
 
         # Threshold-based demotion
         is_structural = confidence >= 0.5

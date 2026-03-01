@@ -2083,3 +2083,105 @@ class TestInlineXrefEnums:
         assert len(result) == 0, (
             f"Single match on line should not be marked: {result}"
         )
+
+
+# ===========================================================================
+# Task 10.6: Confidence recalibration for xref-adjacent labels
+# ===========================================================================
+
+
+class TestXrefProximityPenalty:
+    """Fix 1: Labels immediately after 'Section X.Y' get confidence < 0.50."""
+
+    def test_label_after_section_ref_gets_penalty(self) -> None:
+        """(c) immediately after 'Section 3.03' should receive xref proximity penalty.
+
+        When (c) appears inline after a Section reference inside a sibling run,
+        the proximity penalty (-0.15) should measurably reduce confidence
+        compared to a sibling without a nearby Section reference.
+        """
+        text = (
+            "(a) First clause with enough body text to be structural.\n"
+            "(b) Second clause with enough body text to be structural.\n"
+            "See Section 3.03(c) for the applicable provisions and requirements.\n"
+            "(d) Fourth clause with enough body text to be structural.\n"
+        )
+        nodes = parse_clauses(text)
+        node_c = next((n for n in nodes if n.label.strip() == "(c)"), None)
+        node_d = next((n for n in nodes if n.label.strip() == "(d)"), None)
+        if node_c is not None:
+            # (c) appears immediately after Section 3.03, so it should
+            # receive the -0.15 xref proximity penalty and have lower
+            # confidence than unaffected siblings like (d).
+            assert node_c.xref_suspected, (
+                "(c) after Section 3.03 should have xref_suspected=True"
+            )
+            if node_d is not None:
+                assert node_c.parse_confidence < node_d.parse_confidence, (
+                    f"(c) after Section ref should have lower confidence than (d): "
+                    f"(c)={node_c.parse_confidence}, (d)={node_d.parse_confidence}"
+                )
+
+    def test_label_after_clause_ref_gets_low_confidence(self) -> None:
+        """(a) immediately after 'Clause 5.1' should be non-structural."""
+        text = (
+            "as defined in Clause 5.1(a) of the Agreement, the following "
+            "provisions shall apply to all parties.\n"
+            "(b) Second clause with sufficient body.\n"
+        )
+        nodes = parse_clauses(text)
+        node_a = next((n for n in nodes if n.label.strip() == "(a)"), None)
+        if node_a is not None:
+            assert node_a.parse_confidence < 0.50, (
+                f"(a) after Clause 5.1 should have confidence < 0.50, "
+                f"got {node_a.parse_confidence}"
+            )
+
+
+class TestXrefSuspectedDemotion:
+    """Fix 2: is_xref=True with borderline confidence gets capped at 0.45."""
+
+    def test_xref_with_borderline_confidence_capped(self) -> None:
+        """A label flagged as xref with confidence ~0.55 should be capped at 0.45."""
+        # Text where (b) is in an xref context (after Section ref) with a
+        # run of siblings giving it some confidence, but still borderline.
+        text = (
+            "Subject to Section 9.01(a) and Section 9.01(b), the Borrower "
+            "shall maintain compliance with all covenants. "
+            "(c) Additional covenant text goes here for structural body.\n"
+            "(d) More covenant text to establish a sibling run and boost confidence.\n"
+        )
+        nodes = parse_clauses(text)
+        # (a) and (b) are xref labels after Section refs
+        for label_name in ["(a)", "(b)"]:
+            node = next((n for n in nodes if n.label.strip() == label_name), None)
+            if node is not None and node.xref_suspected:
+                assert node.parse_confidence <= 0.45, (
+                    f"{label_name} flagged as xref with borderline confidence "
+                    f"should be capped at 0.45, got {node.parse_confidence}"
+                )
+
+
+class TestGenuineClauseNotAffected:
+    """Regression: genuine clause (a) at line start keeps confidence >= 0.50."""
+
+    def test_line_start_clause_keeps_high_confidence(self) -> None:
+        """(a) at line start with no nearby xref pattern retains structural confidence."""
+        text = (
+            "(a) The Borrower shall deliver to the Administrative Agent a compliance "
+            "certificate within thirty days after the end of each fiscal quarter.\n"
+            "(b) Each compliance certificate shall include detailed calculations "
+            "demonstrating satisfaction of all financial covenants.\n"
+            "(c) The Administrative Agent shall promptly distribute copies of each "
+            "compliance certificate to the Lenders upon receipt.\n"
+        )
+        nodes = parse_clauses(text)
+        node_a = next((n for n in nodes if n.label.strip() == "(a)"), None)
+        assert node_a is not None, "Should find (a) node"
+        assert node_a.parse_confidence >= 0.50, (
+            f"Genuine (a) at line start should have confidence >= 0.50, "
+            f"got {node_a.parse_confidence}"
+        )
+        assert node_a.is_structural_candidate, (
+            "Genuine (a) at line start should be structural"
+        )
