@@ -793,8 +793,8 @@ class TocFence:
     def is_in_toc(self, position: int) -> bool:
         """Check if a character position falls within a detected TOC region.
 
-        Uses binary search for O(log k) lookup where k = number of TOC regions.
-        In practice k is 0-2 for virtually all documents.
+        Linear scan, O(k) where k = number of TOC regions.
+        In practice k is 0-2 for virtually all documents, so effectively O(1).
         """
         for start, end in self._ranges:
             if start <= position < end:
