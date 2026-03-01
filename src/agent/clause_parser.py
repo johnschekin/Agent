@@ -103,8 +103,10 @@ _XREF_RANGE_ENDPOINT_RE = re.compile(
 # immediately preceding an enumerator. Catches cases _XREF_CONTEXT_RE misses
 # due to whitespace/formatting variations.
 _XREF_SECTION_IMMEDIATE_RE = re.compile(
-    r"(?:Section|Sections|SECTION|SECTIONS|§|Sec\.)\s+"
-    r"\d+(?:\.\d+)*\s*$",
+    r"(?:"
+    r"(?:Section|Sections|SECTION|SECTIONS|§|Sec\.)\s+\d+(?:\.\d+)*"
+    r"|(?:clause|clauses|paragraph|paragraphs)(?:\s+\d+(?:\.\d+)*)?"
+    r")\s*$",
     re.IGNORECASE,
 )
 
@@ -116,6 +118,21 @@ _XREF_LIST_CONTINUATION_RE = re.compile(
     r"\s*\([a-zA-Z0-9ivxlc]+\)"
     r"(?:\s*(?:,|and|or)\s*\([a-zA-Z0-9ivxlc]+\))*"
     r"\s*(?:,|and|or)\s*$",
+    re.IGNORECASE,
+)
+
+# Fix 3 (sub-reference chain): detect "(label)" immediately before current
+# enumerator, e.g. Section 7.06(s)(i) — the (i) is preceded by (s) which is
+# preceded by "Section 7.06". We check a 10-char window for a preceding paren
+# label, then look 100 chars further back for a Section anchor.
+_XREF_SUB_REF_CHAIN_RE = re.compile(
+    r"\([a-zA-Z0-9]+\)\s*$",
+)
+
+# Fix 4 (definition-of lookback): detect "definition of "Term"...(26)" where
+# the (26) is a clause number reference within the definition.
+_XREF_DEFINITION_OF_RE = re.compile(
+    r"definition\s+of\s+[\"'\u201c]?\w+",
     re.IGNORECASE,
 )
 
@@ -227,10 +244,10 @@ def _is_xref(text: str, pos: int, match_end: int) -> bool:
     if _XREF_RANGE_ENDPOINT_RE.search(window):
         return True
 
-    # Fix 1: Direct "Section X.XX(" lookback within 30 chars.
+    # Fix 1: Direct "Section X.XX(" lookback within 60 chars.
     # Catches inline xrefs like "Section 6.01(a)" that _XREF_CONTEXT_RE
-    # misses due to whitespace or formatting variations.
-    narrow_start = max(0, pos - 30)
+    # misses due to whitespace, newlines, or formatting variations.
+    narrow_start = max(0, pos - 60)
     narrow_window = text[narrow_start:pos]
     if _XREF_SECTION_IMMEDIATE_RE.search(narrow_window):
         return True
@@ -241,6 +258,27 @@ def _is_xref(text: str, pos: int, match_end: int) -> bool:
     wide_start = max(0, pos - 300)
     wide_window = text[wide_start:pos]
     if _XREF_LIST_CONTINUATION_RE.search(wide_window):
+        return True
+
+    # Fix 3: Sub-reference chain detection.
+    # Pattern: Section 7.06(s)(i) — the (i) is immediately preceded by (s)
+    # which is preceded by "Section 7.06". Check 10 chars before current pos
+    # for a preceding paren label, then 100 chars before that for a Section anchor.
+    sub_ref_start = max(0, pos - 10)
+    sub_ref_window = text[sub_ref_start:pos]
+    if _XREF_SUB_REF_CHAIN_RE.search(sub_ref_window):
+        # Found a preceding "(label)" — now check wider context for Section anchor
+        chain_start = max(0, pos - 100)
+        chain_window = text[chain_start:pos]
+        if _XREF_SECTION_IMMEDIATE_RE.search(chain_window):
+            return True
+
+    # Fix 4: "definition of" lookback.
+    # Pattern: definition of "Permitted Liens"...(26) — the (26) is a clause
+    # number reference within the definition.
+    def_start = max(0, pos - 100)
+    def_window = text[def_start:pos]
+    if _XREF_DEFINITION_OF_RE.search(def_window):
         return True
 
     # Lookahead: check for "of this Section", "above", "hereof" etc.

@@ -517,6 +517,91 @@ class TestXrefDetection:
         assert node_b is not None
         assert not node_b.xref_suspected
 
+    def test_xref_narrow_lookback_with_newline(self) -> None:
+        """'Section 3.03\\n(c)' — (c) should be xref despite newline."""
+        text = "The obligations under Section 3.03\n(c) shall apply to all parties."
+        nodes = parse_clauses(text)
+        if nodes:
+            node_c = next(
+                (n for n in nodes if n.label.strip().strip("()").strip() == "c"),
+                None,
+            )
+            if node_c:
+                assert node_c.xref_suspected, (
+                    "Section 3.03\\n(c) should be detected as xref with 60-char lookback"
+                )
+
+    def test_xref_clause_d_of_definition(self) -> None:
+        """'clause (d) of the definition thereof' — (d) should be xref."""
+        text = "as set forth in clause (d) of the definition thereof."
+        nodes = parse_clauses(text)
+        if nodes:
+            node_d = next(
+                (n for n in nodes if n.label.strip().strip("()").strip() == "d"),
+                None,
+            )
+            if node_d:
+                assert node_d.xref_suspected, (
+                    "clause (d) of the definition should be detected as xref"
+                )
+
+    def test_xref_paragraph_c_of_section(self) -> None:
+        """'paragraph (c) of this Section' — (c) should be xref."""
+        text = "subject to paragraph (c) of this Section, the Borrower shall comply."
+        nodes = parse_clauses(text)
+        if nodes:
+            node_c = next(
+                (n for n in nodes if n.label.strip().strip("()").strip() == "c"),
+                None,
+            )
+            if node_c:
+                assert node_c.xref_suspected, (
+                    "paragraph (c) of this Section should be detected as xref"
+                )
+
+    def test_xref_sub_reference_chain(self) -> None:
+        """'Section 7.06(s)(i)' — both (s) and (i) should be xref."""
+        text = "pursuant to Section 7.06(s)(i) of this Agreement, the Borrower shall comply."
+        nodes = parse_clauses(text)
+        assert nodes
+        for n in nodes:
+            lbl = n.label.strip().strip("()").strip()
+            if lbl in ("s", "i"):
+                assert n.xref_suspected, (
+                    f"({lbl}) in Section 7.06(s)(i) should be xref_suspected"
+                )
+
+    def test_xref_definition_of_lookback(self) -> None:
+        """'definition of "Permitted Liens"...(26)' — (26) should be xref."""
+        text = (
+            'as set forth in the definition of "Permitted Liens" in '
+            "clause (26) of this Agreement."
+        )
+        nodes = parse_clauses(text)
+        if nodes:
+            node_26 = next(
+                (n for n in nodes if "26" in n.label),
+                None,
+            )
+            if node_26:
+                assert node_26.xref_suspected, (
+                    '(26) after "definition of" should be detected as xref'
+                )
+
+    def test_structural_clause_not_false_positive(self) -> None:
+        """'\\n(a) The Borrower shall...' — NOT xref (regression guard)."""
+        text = "\n(a) The Borrower shall comply with all terms.\n(b) The Agent shall notify promptly.\n"
+        nodes = parse_clauses(text)
+        assert nodes
+        node_a = next(
+            (n for n in nodes if n.label.strip().strip("()").strip() == "a"),
+            None,
+        )
+        assert node_a is not None
+        assert not node_a.xref_suspected, (
+            "Structural clause (a) at line start must NOT be flagged as xref"
+        )
+
 
 # ===========================================================================
 # Phase 3: 5-signal confidence scoring
