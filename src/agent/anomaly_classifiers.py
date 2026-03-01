@@ -1,0 +1,574 @@
+"""Auto-diagnosis classifiers for structural anomalies in the anomaly ledger.
+
+Each classifier examines an undiagnosed anomaly (as a dict) and returns a
+ClassifierResult if the anomaly matches its pattern, or None otherwise.
+
+Classifiers are priority-ordered: lower priority numbers run first, and
+the first match wins.
+
+Usage:
+    from agent.anomaly_classifiers import get_classifiers, classify_anomaly
+
+    classifiers = get_classifiers()
+    result = classify_anomaly(anomaly_dict, classifiers)
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+
+# ── Contracts ────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class ClassifierResult:
+    """Result of a successful classification."""
+
+    matched: bool
+    diagnosis_category: str        # parser_error | legitimate_structure | document_artifact
+    diagnosis_subcategory: str     # P3a, L1, etc.
+    confidence: float              # 0.0-1.0
+    rationale: str                 # explanation for this specific match
+
+
+class AnomalyClassifier(Protocol):
+    """Protocol for anomaly classifiers."""
+
+    rule_id: str
+    priority: int
+    metric_type: str  # which anomaly type this classifier handles
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        """Return ClassifierResult if this classifier matches, None otherwise."""
+        ...
+
+
+# ── Helpers ──────────────────────────────────────────────────────────
+
+def _ctx(anomaly: dict[str, Any]) -> str:
+    """Get context_text, defaulting to empty string."""
+    return anomaly.get("context_text") or ""
+
+
+def _label(anomaly: dict[str, Any]) -> str:
+    """Get label, defaulting to empty string."""
+    return anomaly.get("label") or ""
+
+
+# ── Compiled regex patterns (module-level for performance) ───────────
+
+_RE_PLURAL_S = re.compile(r"\(s\)")
+_RE_TEMPORAL = re.compile(
+    r"(?i)\b(day|month|year|business|calendar|period|quarter|annual|maturity|date|interest)\b"
+)
+_RE_PROVISO = re.compile(
+    r"(?i)(provided\s+that|except\s+that|subject\s+to|so\s+long\s+as)"
+)
+_RE_XREF = re.compile(
+    r"(?i)(Section|Clause|Article|Paragraph)\s+\d"
+)
+_RE_RESERVED = re.compile(
+    r"(?i)\b(Reserved|Intentionally|Not\s+Used)\b|\[Reserved\]|\[Intentionally"
+)
+_RE_DEFINITION = re.compile(
+    r"(?i)\b(Definition|Defined\s+Term|Interpretation)\b"
+)
+_RE_BOILERPLATE = re.compile(
+    r"(?i)\b(Miscellaneous|Notices|Counterpart|Governing\s+Law|Entire\s+Agreement"
+    r"|Severability|Waiver|Amendment)\b"
+)
+_RE_AMENDMENT = re.compile(
+    r"(?i)\b(Amendment|Supplement|Restatement|Modification)\b"
+)
+_RE_EXHIBIT = re.compile(
+    r"(?i)\b(Exhibit|Schedule|Annex|Appendix)\b"
+)
+_RE_CLAUSE_LABELS = re.compile(r"\([abci]\)")
+
+
+# ── Classifier Implementations ──────────────────────────────────────
+
+class P3dPluralClassifier:
+    """Plural `(s)` marker parsed as clause label."""
+
+    rule_id = "P3d_plural"
+    priority = 10
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        label = _label(anomaly)
+        if not _RE_PLURAL_S.search(label):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P3d",
+            confidence=0.95,
+            rationale=f"Plural marker '{label}' parsed as clause label",
+        )
+
+
+class P3dPluralGapClassifier:
+    """Gap caused by plural `(s)` — expected_ordinal == 19 (ordinal for 's')."""
+
+    rule_id = "P3d_plural_gap"
+    priority = 15
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        expected = anomaly.get("expected_ordinal")
+        level_type = anomaly.get("level_type")
+        if level_type != "alpha":
+            return None
+        # ordinal 19 = 's', which is the ordinal for the (s) plural marker
+        if expected != 19:
+            return None
+        # Additional signal: gap involving high ordinals suggests proviso context
+        gap_size = anomaly.get("gap_size") or 0
+        if gap_size < 1:
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P3d",
+            confidence=0.85,
+            rationale=f"Gap at ordinal 19 ('s') likely caused by plural marker (s) "
+            f"being parsed as clause label (gap_size={gap_size})",
+        )
+
+
+class P3bTemporalClassifier:
+    """Numeric temporal value parsed as clause label."""
+
+    rule_id = "P3b_temporal"
+    priority = 20
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        if anomaly.get("level_type") != "numeric":
+            return None
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        if not _RE_TEMPORAL.search(ctx):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P3b",
+            confidence=0.85,
+            rationale=f"Numeric temporal reference in context: "
+            f"'{ctx[:80]}...' parsed as clause label",
+        )
+
+
+class P3aProvisoClassifier:
+    """Proviso `(x)/(y)/(z)` context — high alpha ordinals in proviso context."""
+
+    rule_id = "P3a_proviso"
+    priority = 30
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        if anomaly.get("level_type") != "alpha":
+            return None
+        expected = anomaly.get("expected_ordinal")
+        if expected is None:
+            return None
+        # x=24, y=25, z=26
+        if expected < 24:
+            return None
+        ctx = _ctx(anomaly)
+        # Match if expected_ordinal in {24, 25, 26} (proviso range) OR
+        # context matches proviso patterns
+        if expected in (24, 25, 26):
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P3a",
+                confidence=0.95,
+                rationale=f"Proviso marker ordinal {expected} (x/y/z range) "
+                f"likely parsed as clause label",
+            )
+        if ctx and _RE_PROVISO.search(ctx):
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P3a",
+                confidence=0.90,
+                rationale=f"High alpha ordinal ({expected}) with proviso context: "
+                f"'{ctx[:60]}...'",
+            )
+        return None
+
+
+class P3cXrefClassifier:
+    """Cross-reference suffix parsed as clause label."""
+
+    rule_id = "P3c_xref"
+    priority = 35
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        if not _RE_XREF.search(ctx):
+            return None
+        gap_size = anomaly.get("gap_size") or 0
+        if gap_size > 3:
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P3c",
+            confidence=0.80,
+            rationale=f"Cross-reference in context with small gap "
+            f"(gap_size={gap_size}): '{ctx[:80]}...'",
+        )
+
+
+class P0MultiDocClassifier:
+    """Multi-document conflation — article_num > 15 or gap_size > 5."""
+
+    rule_id = "P0_multi_doc"
+    priority = 50
+    metric_type = "article_numbering_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        article_num = anomaly.get("article_num")
+        gap_size = anomaly.get("gap_size") or 0
+        if article_num is not None and article_num > 15:
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P0",
+                confidence=0.80,
+                rationale=f"Article {article_num} > 15 suggests multi-document "
+                f"conflation (gap_size={gap_size})",
+            )
+        if gap_size > 5:
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P0",
+                confidence=0.75,
+                rationale=f"Large article gap (gap_size={gap_size}) suggests "
+                f"multi-document conflation",
+            )
+        return None
+
+
+class P0MultiDocAwsClassifier:
+    """Multi-doc: articles without sections in docs that have article numbering gaps.
+
+    This classifier requires cross-anomaly context: it checks if the
+    same doc_id has article_numbering_gap anomalies. If so, high article
+    numbers are likely from a conflated subsidiary document.
+
+    Must be initialized with the set of doc_ids that have article_numbering_gap
+    anomalies and their max "normal" article numbers.
+    """
+
+    rule_id = "P0_multi_doc_aws"
+    priority = 55
+    metric_type = "article_without_sections"
+
+    def __init__(self, docs_with_article_gaps: set[str] | None = None) -> None:
+        self._docs_with_article_gaps: set[str] = docs_with_article_gaps or set()
+
+    def set_docs_with_article_gaps(self, doc_ids: set[str]) -> None:
+        """Set the doc_ids that have article_numbering_gap anomalies."""
+        self._docs_with_article_gaps = doc_ids
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        doc_id = anomaly.get("doc_id", "")
+        if doc_id not in self._docs_with_article_gaps:
+            return None
+        article_num = anomaly.get("article_num")
+        if article_num is not None and article_num > 15:
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P0",
+                confidence=0.75,
+                rationale=f"Article {article_num} without sections in doc "
+                f"with article numbering gaps — likely multi-doc conflation",
+            )
+        return None
+
+
+class P1TocClassifier:
+    """TOC/body confusion — very short context text for section_without_clauses.
+
+    Excludes headings that match more specific classifiers (reserved,
+    definition, exhibit, boilerplate) so those can be caught at their
+    own priority level.
+    """
+
+    rule_id = "P1_toc"
+    priority = 60
+    metric_type = "section_without_clauses"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if len(ctx) >= 30:
+            return None
+        if not ctx:
+            return None
+        # Don't steal from more-specific classifiers that run later
+        if _RE_RESERVED.search(ctx):
+            return None
+        if _RE_DEFINITION.search(ctx):
+            return None
+        if _RE_EXHIBIT.search(ctx):
+            return None
+        if _RE_BOILERPLATE.search(ctx):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P1",
+            confidence=0.60,
+            rationale=f"Very short context ({len(ctx)} chars) suggests "
+            f"TOC entry parsed as section: '{ctx}'",
+        )
+
+
+class L1ReservedClassifier:
+    """Reserved placeholder section."""
+
+    rule_id = "L1_reserved"
+    priority = 70
+    metric_type = "section_without_clauses"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        if not _RE_RESERVED.search(ctx):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L1",
+            confidence=0.95,
+            rationale=f"Section is reserved/placeholder: '{ctx}'",
+        )
+
+
+class L6DefinitionClassifier:
+    """Definition section — holds defined terms, not clause trees."""
+
+    rule_id = "L6_definition"
+    priority = 75
+    metric_type = "section_without_clauses"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        if not _RE_DEFINITION.search(ctx):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L6",
+            confidence=0.90,
+            rationale=f"Definition/interpretation section: '{ctx}'",
+        )
+
+
+class L2SingleParaClassifier:
+    """Single-paragraph section — no clause labels found in context.
+
+    Excludes headings that match more specific classifiers (boilerplate,
+    exhibit) so those can be caught at their own priority level.
+    """
+
+    rule_id = "L2_single_para"
+    priority = 80
+    metric_type = "section_without_clauses"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        # Check that context doesn't contain clause labels like (a), (b), (i)
+        if _RE_CLAUSE_LABELS.search(ctx):
+            return None
+        # Don't steal from more-specific classifiers that run later
+        if _RE_BOILERPLATE.search(ctx):
+            return None
+        if _RE_EXHIBIT.search(ctx):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L2",
+            confidence=0.70,
+            rationale=f"Section has no clause labels in context — "
+            f"likely single-paragraph: '{ctx[:60]}'",
+        )
+
+
+class L3BoilerplateClassifier:
+    """Boilerplate section — common boilerplate heading patterns."""
+
+    rule_id = "L3_boilerplate"
+    priority = 90
+    metric_type = "section_without_clauses"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        if not _RE_BOILERPLATE.search(ctx):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L3",
+            confidence=0.80,
+            rationale=f"Boilerplate section heading: '{ctx}'",
+        )
+
+
+class D2AmendmentClassifier:
+    """Amendment skeleton — articles without sections in amendment documents."""
+
+    rule_id = "D2_amendment"
+    priority = 95
+    metric_type = "article_without_sections"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        if not _RE_AMENDMENT.search(ctx):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="document_artifact",
+            diagnosis_subcategory="D2",
+            confidence=0.85,
+            rationale=f"Amendment skeleton article: '{ctx}'",
+        )
+
+
+class D3ExhibitClassifier:
+    """Exhibit/schedule artifact for section_without_clauses."""
+
+    rule_id = "D3_exhibit"
+    priority = 100
+    metric_type = "section_without_clauses"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        if not _RE_EXHIBIT.search(ctx):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="document_artifact",
+            diagnosis_subcategory="D3",
+            confidence=0.80,
+            rationale=f"Exhibit/schedule section: '{ctx}'",
+        )
+
+
+# ── Registry ─────────────────────────────────────────────────────────
+
+def get_classifiers(
+    docs_with_article_gaps: set[str] | None = None,
+) -> list[AnomalyClassifier]:
+    """Return all classifiers sorted by priority (lowest first = runs first).
+
+    Args:
+        docs_with_article_gaps: Set of doc_ids that have article_numbering_gap
+            anomalies. Required for the P0_multi_doc_aws classifier. If None,
+            that classifier will match nothing.
+    """
+    classifiers: list[AnomalyClassifier] = [
+        P3dPluralClassifier(),
+        P3dPluralGapClassifier(),
+        P3bTemporalClassifier(),
+        P3aProvisoClassifier(),
+        P3cXrefClassifier(),
+        P0MultiDocClassifier(),
+        P0MultiDocAwsClassifier(docs_with_article_gaps),
+        P1TocClassifier(),
+        L1ReservedClassifier(),
+        L6DefinitionClassifier(),
+        L2SingleParaClassifier(),
+        L3BoilerplateClassifier(),
+        D2AmendmentClassifier(),
+        D3ExhibitClassifier(),
+    ]
+    # Sort by priority (stable sort preserves declaration order for ties)
+    classifiers.sort(key=lambda c: c.priority)
+    return classifiers
+
+
+def classify_anomaly(
+    anomaly: dict[str, Any],
+    classifiers: list[AnomalyClassifier],
+) -> ClassifierResult | None:
+    """Run classifiers against a single anomaly. First match wins.
+
+    Only runs classifiers whose metric_type matches the anomaly.
+    """
+    metric_type = anomaly.get("metric_type", "")
+    for clf in classifiers:
+        if clf.metric_type != metric_type:
+            continue
+        result = clf.classify(anomaly)
+        if result is not None:
+            return result
+    return None
+
+
+def classify_batch(
+    anomalies: list[dict[str, Any]],
+    classifiers: list[AnomalyClassifier] | None = None,
+) -> list[tuple[dict[str, Any], ClassifierResult | None, str | None]]:
+    """Classify a batch of anomalies. Returns list of (anomaly, result, rule_id).
+
+    Automatically extracts docs_with_article_gaps from the anomalies to
+    initialize the P0_multi_doc_aws classifier.
+    """
+    # Extract doc_ids with article_numbering_gap anomalies
+    docs_with_gaps: set[str] = set()
+    for a in anomalies:
+        if a.get("metric_type") == "article_numbering_gap":
+            doc_id = a.get("doc_id")
+            if doc_id:
+                docs_with_gaps.add(doc_id)
+
+    if classifiers is None:
+        classifiers = get_classifiers(docs_with_gaps)
+    else:
+        # Update the P0_multi_doc_aws classifier if present
+        for clf in classifiers:
+            if isinstance(clf, P0MultiDocAwsClassifier):
+                clf.set_docs_with_article_gaps(docs_with_gaps)
+
+    results: list[tuple[dict[str, Any], ClassifierResult | None, str | None]] = []
+    for anomaly in anomalies:
+        metric_type = anomaly.get("metric_type", "")
+        matched_result: ClassifierResult | None = None
+        matched_rule_id: str | None = None
+        for clf in classifiers:
+            if clf.metric_type != metric_type:
+                continue
+            result = clf.classify(anomaly)
+            if result is not None:
+                matched_result = result
+                matched_rule_id = clf.rule_id
+                break
+        results.append((anomaly, matched_result, matched_rule_id))
+
+    return results
