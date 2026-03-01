@@ -487,7 +487,9 @@ def _take_coverage_snapshot(
             WHERE metric_type = ?
         """, [mt]).fetchone()
 
-        assert row is not None
+        if row is None:
+            print(f"  ERROR: no coverage data for metric_type={mt}", file=sys.stderr)
+            continue
         total, diagnosed, fixed, undiagnosed = row
 
         ledger.execute("""
