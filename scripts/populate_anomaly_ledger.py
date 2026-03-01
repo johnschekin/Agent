@@ -523,7 +523,8 @@ def _enumerate_bad_borrower(
               OR LOWER(borrower) LIKE '%dated%'
               OR LOWER(borrower) LIKE '%as of%'
               OR LOWER(borrower) LIKE '%lender%'
-              OR LOWER(borrower) LIKE '%agent%'
+              OR LOWER(borrower) LIKE '% agent%'
+              OR LOWER(borrower) LIKE 'agent%'
               OR LOWER(TRIM(borrower)) IN ('the', 'each', 'collectively', 's')
               OR LOWER(borrower) LIKE '%debtor%'
               OR LOWER(borrower) LIKE '%be merged%'
