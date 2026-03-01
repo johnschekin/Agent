@@ -624,12 +624,36 @@ def extract_section_range(text: str) -> list[tuple[str, str]]:
     return [(m.group(1), m.group(2)) for m in SECTION_RANGE_RE.finditer(text)]
 
 
+def _detect_ocr_text(text: str, sample_size: int = 20_000) -> bool:
+    """Detect OCR-scanned text by line length distribution.
+
+    OCR text characteristically has very short lines (< 50 chars) because
+    the OCR engine preserves original PDF line breaks. HTML-converted CAs
+    have long lines (200+ chars) for prose paragraphs.
+
+    Args:
+        text: Full document text.
+        sample_size: Number of chars to sample from the start.
+
+    Returns:
+        True if >70% of non-empty lines in the sample are < 50 chars.
+    """
+    sample = text[:sample_size]
+    lines = sample.split("\n")
+    non_empty = [line for line in lines if line.strip()]
+    if len(non_empty) < 10:
+        return False
+    short = sum(1 for line in non_empty if len(line.strip()) < 50)
+    return short / len(non_empty) > 0.70
+
+
 def _is_toc_entry(
     text: str,
     match_start: int,
     match_end: int,
     *,
     min_signals: int = 1,
+    is_ocr: bool = False,
 ) -> bool:
     """Detect if a heading match is a Table of Contents entry.
 
@@ -709,15 +733,17 @@ def _is_toc_entry(
     # R6-fix F12: raised threshold from 6→7 short lines AND require no lines > 100 chars
     # in the window. Body ARTICLE headings followed by section headings look short-lined,
     # but unlike real TOC, they are eventually followed by long prose paragraphs.
-    after_text = text[match_end:match_end + 500]
-    lines = after_text.split("\n")
-    non_empty = [line for line in lines[:10] if line.strip()]
-    short_lines = sum(1 for line in non_empty if len(line.strip()) < 50)
-    has_long_line = any(len(line.strip()) > 100 for line in non_empty)
-    if short_lines >= 7 and len(non_empty) >= 8 and not has_long_line:
-        signal_count += 1
-        if signal_count >= min_signals:
-            return True
+    # P2: Skip for OCR documents where ALL text has short lines.
+    if not is_ocr:
+        after_text = text[match_end:match_end + 500]
+        lines = after_text.split("\n")
+        non_empty = [line for line in lines[:10] if line.strip()]
+        short_lines = sum(1 for line in non_empty if len(line.strip()) < 50)
+        has_long_line = any(len(line.strip()) > 100 for line in non_empty)
+        if short_lines >= 7 and len(non_empty) >= 8 and not has_long_line:
+            signal_count += 1
+            if signal_count >= min_signals:
+                return True
 
     return False
 
@@ -1056,7 +1082,7 @@ class DocOutline:
     All char offsets are GLOBAL (position in full text), never section-relative.
     """
     __slots__ = (
-        "_text", "_filename",
+        "_text", "_filename", "_is_ocr",
         "_articles", "_sections", "_definitions",
         "_synthetic_article_nums",
         "_article_by_num", "_section_by_num", "_def_by_name",
@@ -1067,6 +1093,7 @@ class DocOutline:
     def __init__(self, text: str, filename: str = "") -> None:
         self._text = text
         self._filename = filename
+        self._is_ocr = _detect_ocr_text(text)
 
         # Phase 1: detect articles
         self._articles: list[OutlineArticle] = []
@@ -1099,12 +1126,15 @@ class DocOutline:
             all_unmapped = all(s.get("article_num", 0) == 0 for s in raw_sections)
             if not raw_articles or all_unmapped:
                 raw_articles = self._synthesize_articles_from_sections(raw_sections)
-            elif any(s.get("article_num", 0) == 0 for s in raw_sections):
-                # If article detection is partial, align orphan sections by major number.
+            else:
+                # Fix 3: Reconcile section-article linkage by section number prefix.
+                # Extends orphan-only logic to ALL sections: section "9.05" always
+                # belongs to article 9, overriding char-range-based assignment that
+                # can misplace sections into the wrong article (e.g., when a definition
+                # cross-references "Section 9.05" early in article 1, the dedup may
+                # keep that occurrence and assign article_num=1).
                 known_article_nums = {a["num"] for a in raw_articles}
                 for sec in raw_sections:
-                    if sec.get("article_num", 0) != 0:
-                        continue
                     m = re.match(r"^(\d+)\.", sec.get("number", ""))
                     if not m:
                         continue
@@ -1117,6 +1147,37 @@ class DocOutline:
             # documents (promissory notes, simple CAs) and in cases where the
             # Section X.YY sub-headings are all TOC-rejected or mid-line.
             raw_sections = self._synthesize_sections_from_articles(raw_articles)
+
+        # Fix 4: Per-article synthetic section creation for single-block articles.
+        # After section detection + reconciliation, some articles may still have
+        # zero sections (e.g., "Events of Default" written as a single block with
+        # only clause-level (a)(b)(c) structure, no X.XX sub-headings).
+        # Create a synthetic section for these so clauses can attach.
+        if raw_articles and raw_sections:
+            sections_by_article: dict[int, int] = {}
+            for sec in raw_sections:
+                art = sec.get("article_num", 0)
+                sections_by_article[art] = sections_by_article.get(art, 0) + 1
+            for a in raw_articles:
+                num = a["num"]
+                if sections_by_article.get(num, 0) > 0:
+                    continue
+                art_chars = a.get("char_end", 0) - a.get("char_start", 0)
+                if art_chars < 2000:
+                    continue
+                # Synthesize a single section covering the entire article
+                number = f"{num}.01"
+                sec_text = self._text[a["char_start"]:a["char_end"]]
+                raw_sections.append({
+                    "number": number,
+                    "heading": a.get("title", ""),
+                    "char_start": a["char_start"],
+                    "char_end": a["char_end"],
+                    "article_num": num,
+                    "word_count": len(sec_text.split()),
+                    "is_synthetic": True,
+                })
+
         self._build_articles(raw_articles, raw_sections)
         self._build_definition_index()
         self._build_positional_indices()
@@ -1125,7 +1186,7 @@ class DocOutline:
         """Find ARTICLE headings via _ARTICLE_RE with filtering."""
         matches: list[dict[str, Any]] = []
         for m in _ARTICLE_RE.finditer(self._text):
-            if _is_toc_entry(self._text, m.start(), m.end()):
+            if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                 continue
             label = m.group(1).strip()
             num = _roman_to_int(label.upper())
@@ -1174,7 +1235,7 @@ class DocOutline:
         for m in _ARTICLE_SPLIT_RE.finditer(self._text):
             if m.start() in seen_starts:
                 continue
-            if _is_toc_entry(self._text, m.start(), m.end()):
+            if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                 continue
             label = m.group(1).strip()
             num = _roman_to_int(label.upper())
@@ -1199,7 +1260,7 @@ class DocOutline:
         # Only fires when the primary + split-line regex found zero matches.
         if not matches:
             for m in _ARTICLE_SPACED_RE.finditer(self._text):
-                if _is_toc_entry(self._text, m.start(), m.end()):
+                if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                     continue
                 label = m.group(1).strip()
                 num = _roman_to_int(label.upper())
@@ -1231,7 +1292,7 @@ class DocOutline:
             if raw_count > 0:
                 # Retry primary regex with stricter TOC rejection
                 for m in _ARTICLE_RE.finditer(self._text):
-                    if _is_toc_entry(self._text, m.start(), m.end(), min_signals=2):
+                    if _is_toc_entry(self._text, m.start(), m.end(), min_signals=2, is_ocr=self._is_ocr):
                         continue
                     label = m.group(1).strip()
                     num = _roman_to_int(label.upper())
@@ -1270,7 +1331,7 @@ class DocOutline:
         """
         matches: list[dict[str, Any]] = []
         for m in _SECTION_TOPLEVEL_RE.finditer(self._text):
-            if _is_toc_entry(self._text, m.start(), m.end()):
+            if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                 continue
             label = m.group(1).strip()
             # R5-fix: support both Arabic digits and Roman numerals
@@ -1310,7 +1371,7 @@ class DocOutline:
 
         for pattern in (_PART_ARTICLE_RE, _CHAPTER_ARTICLE_RE, _CLAUSE_TOPLEVEL_RE):
             for m in pattern.finditer(self._text):
-                if _is_toc_entry(self._text, m.start(), m.end()):
+                if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                     continue
                 label = m.group(1).strip()
                 num = _roman_to_int(label.upper())
@@ -1708,7 +1769,7 @@ class DocOutline:
         for m in keyword_matches:
             prefix_len = len("Section ")
             header_end = m.start() + prefix_len + len(m.group(1))
-            if _is_toc_entry(self._text, m.start(), header_end):
+            if _is_toc_entry(self._text, m.start(), header_end, is_ocr=self._is_ocr):
                 continue
             raw_heading = m.group(2)
             heading = ""
@@ -1805,7 +1866,7 @@ class DocOutline:
             # full heading line which includes body text, inflating context)
             prefix_len = len("Section ") if is_keyword_match else 0
             header_end = m.start() + prefix_len + len(m.group(1))
-            if _is_toc_entry(self._text, m.start(), header_end):
+            if _is_toc_entry(self._text, m.start(), header_end, is_ocr=self._is_ocr):
                 continue
             number = m.group(1).replace(" ", "")  # R6-fix F9: strip OCR space
             # R6-fix F6: normalize Roman-prefix section numbers (e.g., "II.1" → "2.1")
@@ -1924,7 +1985,7 @@ class DocOutline:
             for m in keyword_matches:
                 prefix_len = len("Section ")
                 header_end = m.start() + prefix_len + len(m.group(1))
-                if _is_toc_entry(self._text, m.start(), header_end, min_signals=2):
+                if _is_toc_entry(self._text, m.start(), header_end, min_signals=2, is_ocr=self._is_ocr):
                     continue
                 number = m.group(1).replace(" ", "")
                 if number and not number[0].isdigit():
@@ -1985,7 +2046,7 @@ class DocOutline:
         if not deduped and not articles:
             flat_matches: list[dict[str, Any]] = []
             for m in _SECTION_FLAT_RE.finditer(self._text):
-                if _is_toc_entry(self._text, m.start(), m.end()):
+                if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                     continue
                 num_str = m.group(1)
                 heading = m.group(2).strip()
@@ -2658,9 +2719,41 @@ class DocOutline:
 
         section_text = self._text[sec.char_start:sec.char_end]
         nodes = parse_clauses(section_text, global_offset=sec.char_start)
+
+        # Fix 5: If zero clauses parsed, fall back to full section span.
+        if not nodes:
+            return Ok(XrefSpan(
+                section_num=first.section_num,
+                clause_path=first.clause_path,
+                char_start=sec.char_start,
+                char_end=sec.char_end,
+                resolution_method="section_fallback_zero_clauses",
+            ))
+
         # Convert tuple clause_path to list for resolve_path
         node = resolve_path(nodes, list(first.clause_path))
         if node is None:
+            # Distinguish depth-scope mismatch from true parse invalidity:
+            # token exists in section text, section has depth-1 structural roots,
+            # but the exact clause path isn't represented as a resolvable node.
+            if len(first.clause_path) == 1:
+                token = str(first.clause_path[0] or "")
+                if token and token.lower() in section_text.lower():
+                    depth1_nodes = parse_clauses(
+                        section_text,
+                        global_offset=sec.char_start,
+                        max_depth=1,
+                    )
+                    if any(
+                        n.depth == 1 and n.is_structural_candidate
+                        for n in depth1_nodes
+                    ):
+                        attempted = first.section_num + "".join(first.clause_path)
+                        return Err(XrefResolutionError(
+                            reason="path_invalid_depth_scope_mismatch",
+                            raw_ref=ref,
+                            attempted_path=attempted,
+                        ))
             attempted = first.section_num + "".join(first.clause_path)
             return Err(XrefResolutionError(
                 reason="path_invalid",

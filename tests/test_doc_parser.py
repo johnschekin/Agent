@@ -1,8 +1,8 @@
 """Tests for agent.doc_parser — VP doc_parser port."""
 from __future__ import annotations
 
-from agent.doc_parser import DocOutline, parse_xref
-from agent.parsing_types import ParsedXref
+from agent.doc_parser import DocOutline, _detect_ocr_text, _is_toc_entry, parse_xref
+from agent.parsing_types import Err, ParsedXref
 
 
 # ── DocOutline construction ──────────────────────────────────────────
@@ -173,6 +173,18 @@ class TestDocOutlineMethods:
         assert s is not None
 
 
+class TestResolveXref:
+    def test_depth_scope_mismatch_reason(self) -> None:
+        text = (
+            "ARTICLE VII\n"
+            "7.7 Insurance. (a) Coverage includes (i) property and (ii) casualty.\n"
+        )
+        outline = DocOutline.from_text(text)
+        result = outline.resolve_xref("Section 7.7(i)")
+        assert isinstance(result, Err)
+        assert result.error.reason == "path_invalid_depth_scope_mismatch"
+
+
 # ── from_structure_map ───────────────────────────────────────────────
 
 
@@ -197,3 +209,140 @@ class TestFromStructureMap:
         }
         outline = DocOutline.from_structure_map(text, structure)
         assert len(outline.articles) >= 1
+
+
+# ── P2: OCR Signal 5 bypass ─────────────────────────────────────────
+
+
+class TestDetectOcrText:
+    def test_ocr_text_detected(self) -> None:
+        """Text with many short lines (simulating OCR) should be detected."""
+        # Simulate OCR output: every line is < 50 chars (PDF line breaks preserved)
+        ocr_lines = [
+            "CREDIT AGREEMENT",
+            "dated as of June 15, 2024",
+            "among",
+            "ACME CORPORATION,",
+            "as Borrower,",
+            "THE LENDERS PARTY HERETO,",
+            "and",
+            "EXAMPLE BANK, N.A.,",
+            "as Administrative Agent",
+            "",
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            "1.01 Defined Terms.",
+            '"Indebtedness" means all',
+            "obligations of the Borrower",
+            "arising under any agreement.",
+        ]
+        text = "\n".join(ocr_lines)
+        assert _detect_ocr_text(text) is True
+
+    def test_non_ocr_text_not_detected(self) -> None:
+        """Text with normal long lines (HTML-converted) should NOT be detected."""
+        long_lines = [
+            "CREDIT AGREEMENT dated as of June 15, 2024 among ACME CORPORATION, as Borrower, THE LENDERS PARTY HERETO, and EXAMPLE BANK, N.A., as Administrative Agent and Collateral Agent. " * 2,
+            "ARTICLE I DEFINITIONS. Section 1.01 Defined Terms. As used in this Agreement, the following terms have the meanings specified below, and all other capitalized terms used herein shall have the meanings ascribed thereto in this Agreement. " * 2,
+            '"Indebtedness" means, as to any Person at a particular time, without duplication, all of the following, whether or not included as indebtedness or liabilities in accordance with GAAP. ' * 2,
+        ] * 5
+        text = "\n".join(long_lines)
+        assert _detect_ocr_text(text) is False
+
+    def test_too_few_lines(self) -> None:
+        """Text with fewer than 10 non-empty lines should return False."""
+        text = "Short\n" * 5
+        assert _detect_ocr_text(text) is False
+
+
+class TestSignal5OcrBypass:
+    def _make_ocr_article_text(self) -> str:
+        """OCR document: ARTICLE heading followed by short OCR lines.
+
+        Without the OCR bypass, Signal 5 would reject this as TOC because
+        all the following lines are < 50 chars and there are 8+ non-empty lines.
+        """
+        lines = [
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            '1.01 Defined Terms. As used',
+            "in this Agreement, the",
+            "following terms have the",
+            "meanings specified below.",
+            '"Indebtedness" means all',
+            "obligations of the Borrower",
+            "arising under any agreement",
+            "for borrowed money.",
+            "The term includes all",
+        ]
+        return "\n".join(lines)
+
+    def test_ocr_heading_not_rejected_by_signal5(self) -> None:
+        """An ARTICLE heading in OCR text should NOT be rejected when is_ocr=True."""
+        text = self._make_ocr_article_text()
+        # Match "ARTICLE I" at position 0
+        match_start = 0
+        match_end = len("ARTICLE I")
+        # With is_ocr=True, Signal 5 should be skipped, so not flagged as TOC
+        result = _is_toc_entry(text, match_start, match_end, is_ocr=True)
+        assert result is False
+
+    def test_non_ocr_toc_still_detected_by_signal5(self) -> None:
+        """A non-OCR TOC with short lines should still be detected by Signal 5."""
+        # Classic TOC layout: short lines with section refs
+        toc_lines = [
+            "ARTICLE I",
+            "DEFINITIONS",
+            "Section 1.01",
+            "Section 1.02",
+            "Section 1.03",
+            "ARTICLE II",
+            "THE CREDITS",
+            "Section 2.01",
+            "Section 2.02",
+            "Section 2.03",
+            "ARTICLE III",
+        ]
+        text = "\n".join(toc_lines)
+        match_start = 0
+        match_end = len("ARTICLE I")
+        # With is_ocr=False (default), Signal 5 should still fire
+        result = _is_toc_entry(text, match_start, match_end, is_ocr=False)
+        assert result is True
+
+    def test_ocr_doc_outline_preserves_articles(self) -> None:
+        """DocOutline on an OCR-like document should detect articles (not reject them)."""
+        # Build a full OCR-like document with articles and sections
+        ocr_lines = []
+        # Pad with enough short OCR-like lines to trigger _detect_ocr_text
+        for i in range(50):
+            ocr_lines.append(f"Preamble line {i} short.")
+        ocr_lines.extend([
+            "",
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            '1.01 Defined Terms. As used',
+            "in this Agreement, the",
+            "following terms have the",
+            "meanings specified below.",
+            '"Indebtedness" means all',
+            "obligations of the Borrower",
+            "arising under any agreement",
+            "for borrowed money.",
+            "",
+            "ARTICLE II",
+            "THE CREDITS",
+            "",
+            "2.01 The Commitments.",
+            "Subject to the terms and",
+            "conditions set forth herein,",
+            "each Lender agrees to make",
+            "loans to the Borrower.",
+        ])
+        text = "\n".join(ocr_lines)
+        outline = DocOutline.from_text(text)
+        # Should detect at least 2 articles (not zero due to Signal 5 over-rejection)
+        assert len(outline.articles) >= 2
