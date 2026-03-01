@@ -1,7 +1,7 @@
 """Tests for agent.doc_parser — VP doc_parser port."""
 from __future__ import annotations
 
-from agent.doc_parser import DocOutline, _detect_ocr_text, _int_to_roman, _is_toc_entry, parse_xref
+from agent.doc_parser import DocOutline, TocFence, _detect_ocr_text, _int_to_roman, _is_toc_entry, parse_xref
 from agent.parsing_types import Err, ParsedXref
 
 
@@ -536,3 +536,503 @@ class TestOrphanSectionRescue:
         # Articles 10, 11 should be synthesized for orphan sections
         assert 10 in art_nums, "Synthetic article 10 not found"
         assert 11 in art_nums, "Synthetic article 11 not found"
+
+
+# ── TocFence unit tests ──────────────────────────────────────────────
+
+
+class TestTocFenceBasic:
+    """Test TocFence class in isolation."""
+
+    def test_empty_text(self) -> None:
+        """TocFence on empty text should detect no TOC regions."""
+        fence = TocFence("")
+        assert fence.ranges == []
+        assert fence.is_in_toc(0) is False
+
+    def test_no_toc_plain_text(self) -> None:
+        """Plain body text without TOC markers should not be fenced."""
+        text = (
+            "ARTICLE I\n"
+            "DEFINITIONS\n\n"
+            '1.01 Defined Terms. "Indebtedness" means all obligations of the Borrower. '
+            '"Consolidated EBITDA" means for any period, net income.\n\n'
+            "1.02 Other Interpretive Provisions. Unless otherwise specified.\n\n"
+            "ARTICLE II\n"
+            "THE CREDITS\n\n"
+            "2.01 The Commitments. Subject to the terms and conditions set forth herein.\n\n"
+        )
+        fence = TocFence(text)
+        assert fence.ranges == []
+        assert fence.is_in_toc(0) is False
+        assert fence.is_in_toc(len(text) // 2) is False
+
+    def test_dot_leader_toc_detected(self) -> None:
+        """Classic TOC with dot-leader page numbers should be fenced."""
+        toc_lines = [
+            "TABLE OF CONTENTS",
+            "",
+            "ARTICLE I DEFINITIONS ....... 1",
+            "Section 1.01 Defined Terms ....... 1",
+            "Section 1.02 Other Provisions ....... 5",
+            "ARTICLE II THE CREDITS ....... 8",
+            "Section 2.01 Commitments ....... 8",
+            "Section 2.02 Loans ....... 12",
+            "Section 2.03 Borrowing Procedure ....... 15",
+            "Section 2.04 Repayment ....... 18",
+            "ARTICLE III CONDITIONS ....... 20",
+            "Section 3.01 Initial Conditions ....... 20",
+            "Section 3.02 Each Credit Event ....... 22",
+            "",
+        ]
+        body_lines = [
+            "",
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            "Section 1.01 Defined Terms. As used in this Credit Agreement, the following "
+            "terms shall have the meanings specified below. Each defined term has the meaning "
+            "ascribed to it in this Section or as otherwise defined in this Agreement.",
+            "",
+        ]
+        text = "\n".join(toc_lines + body_lines)
+        fence = TocFence(text)
+        assert len(fence.ranges) >= 1
+        # TOC region should cover the dot-leader TOC listing lines.
+        # The "TABLE OF CONTENTS" header itself may not be fenced (it's not
+        # a listing entry), but the listing entries after it should be.
+        toc_start = fence.ranges[0][0]
+        toc_end = fence.ranges[0][1]
+        # Region should start at or before the first dot-leader line
+        assert toc_start <= text.index("ARTICLE I DEFINITIONS .......")
+        # Region should end before body text
+        assert toc_end <= text.index("ARTICLE I\nDEFINITIONS")
+        # Positions within TOC should be fenced
+        assert fence.is_in_toc(text.index("Section 1.01 Defined Terms .......")) is True
+        # Body text should NOT be fenced
+        body_article_pos = text.index("ARTICLE I\nDEFINITIONS")
+        assert fence.is_in_toc(body_article_pos) is False
+
+    def test_dash_leader_toc_detected(self) -> None:
+        """TOC with dash-leader page numbers should be fenced."""
+        toc_lines = [
+            "TABLE OF CONTENTS",
+            "",
+            "ARTICLE I DEFINITIONS ---- 1",
+            "Section 1.01 Defined Terms ---- 1",
+            "Section 1.02 Other Provisions ---- 5",
+            "ARTICLE II THE CREDITS ---- 8",
+            "Section 2.01 Commitments ---- 8",
+            "Section 2.02 Loans ---- 12",
+            "Section 2.03 Borrowing ---- 15",
+            "Section 2.04 Repayment ---- 18",
+            "ARTICLE III CONDITIONS ---- 20",
+            "",
+        ]
+        body_lines = [
+            "",
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            "Section 1.01 Defined Terms. As used in this Credit Agreement, the following "
+            "terms shall have the meanings specified below for purposes of this Agreement.",
+            "",
+        ]
+        text = "\n".join(toc_lines + body_lines)
+        fence = TocFence(text)
+        assert len(fence.ranges) >= 1
+        # TOC content should be fenced
+        assert fence.is_in_toc(text.index("Section 1.01 Defined Terms ----")) is True
+
+    def test_toc_header_proximity_anchor(self) -> None:
+        """TOC region anchored by TABLE OF CONTENTS header proximity."""
+        toc_lines = [
+            "TABLE OF CONTENTS",
+            "",
+            "ARTICLE I DEFINITIONS",
+            "Section 1.01 Defined Terms",
+            "Section 1.02 Other Provisions",
+            "ARTICLE II THE CREDITS",
+            "Section 2.01 Commitments",
+            "Section 2.02 Loans",
+            "Section 2.03 Borrowing",
+            "Section 2.04 Repayment",
+            "ARTICLE III CONDITIONS",
+            "Section 3.01 Initial Conditions",
+            "",
+        ]
+        body_lines = [
+            "",
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            "Section 1.01 Defined Terms. As used in this Credit Agreement, the following "
+            "terms shall have the meanings specified below for purposes of this Agreement.",
+            "",
+        ]
+        text = "\n".join(toc_lines + body_lines)
+        fence = TocFence(text)
+        assert len(fence.ranges) >= 1
+        # TOC section listings should be fenced
+        assert fence.is_in_toc(text.index("Section 1.01 Defined Terms\n")) is True
+
+    def test_body_sections_not_fenced(self) -> None:
+        """Real body sections should NOT be fenced even when document has TOC."""
+        toc_lines = [
+            "TABLE OF CONTENTS",
+            "",
+            "ARTICLE I DEFINITIONS ....... 1",
+            "Section 1.01 Defined Terms ....... 1",
+            "Section 1.02 Other Provisions ....... 5",
+            "ARTICLE II THE CREDITS ....... 8",
+            "Section 2.01 Commitments ....... 8",
+            "Section 2.02 Loans ....... 12",
+            "",
+        ]
+        body_lines = [
+            "",
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            "Section 1.01 Defined Terms. As used in this Credit Agreement, the following "
+            "terms shall have the meanings specified below. Each defined term has the meaning "
+            "ascribed to it in this Section or as otherwise defined in this Agreement. "
+            "All terms used herein and not otherwise defined shall have the meanings "
+            "ascribed to them in the Uniform Commercial Code as in effect from time to time.",
+            "",
+            "Section 1.02 Other Interpretive Provisions. Unless otherwise specified herein, "
+            "all references to Sections, Exhibits, and Schedules shall refer to the corresponding "
+            "Sections, Exhibits, and Schedules of or to this Agreement.",
+            "",
+            "ARTICLE II",
+            "THE CREDITS",
+            "",
+            "Section 2.01 The Commitments. Subject to the terms and conditions set forth herein, "
+            "each Lender severally agrees to make revolving credit loans to the Borrower from "
+            "time to time during the Availability Period in an aggregate principal amount not to "
+            "exceed such Lender's Commitment.",
+            "",
+        ]
+        text = "\n".join(toc_lines + body_lines)
+        fence = TocFence(text)
+        # Body sections should NOT be fenced
+        body_start = text.index("ARTICLE I\nDEFINITIONS")
+        body_sec = text.index("Section 1.01 Defined Terms. As used")
+        body_sec2 = text.index("Section 1.02 Other Interpretive")
+        body_art2 = text.index("ARTICLE II\nTHE CREDITS")
+        assert fence.is_in_toc(body_start) is False
+        assert fence.is_in_toc(body_sec) is False
+        assert fence.is_in_toc(body_sec2) is False
+        assert fence.is_in_toc(body_art2) is False
+
+    def test_short_document_no_toc(self) -> None:
+        """A short document with section headings should NOT trigger TocFence."""
+        text = (
+            "Section 1 Definitions\n\n"
+            "1.01 Defined Terms. As used in this Agreement.\n\n"
+            "Section 2 The Credits\n\n"
+            "2.01 The Commitments. Subject to the terms.\n\n"
+            "Section 3 Conditions Precedent\n\n"
+            "3.01 Conditions. The obligation of each Lender.\n\n"
+        )
+        fence = TocFence(text)
+        assert fence.ranges == []
+
+    def test_toc_at_end_of_document(self) -> None:
+        """A TOC appearing at the end of the document (unusual) should still be detected."""
+        body_lines = [
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            "Section 1.01 Defined Terms. As used in this Credit Agreement, the following "
+            "terms shall have the meanings specified below for purposes of this Agreement.",
+            "",
+            "Section 1.02 Other Provisions. Unless otherwise specified herein.",
+            "",
+        ]
+        toc_lines = [
+            "TABLE OF CONTENTS",
+            "",
+            "ARTICLE I DEFINITIONS ....... 1",
+            "Section 1.01 Defined Terms ....... 1",
+            "Section 1.02 Other Provisions ....... 5",
+            "ARTICLE II THE CREDITS ....... 8",
+            "Section 2.01 Commitments ....... 8",
+            "Section 2.02 Loans ....... 12",
+            "Section 2.03 Borrowing Procedure ....... 15",
+        ]
+        text = "\n".join(body_lines + toc_lines)
+        fence = TocFence(text)
+        assert len(fence.ranges) >= 1
+        # TOC entries at end should be fenced
+        toc_section_pos = text.index("Section 1.01 Defined Terms .......")
+        assert fence.is_in_toc(toc_section_pos) is True
+        # Body sections should not be fenced
+        body_sec_pos = text.index("Section 1.01 Defined Terms. As used")
+        assert fence.is_in_toc(body_sec_pos) is False
+
+    def test_very_short_toc_not_detected(self) -> None:
+        """A TOC with only 2-3 dot-leader lines should NOT trigger the fence
+        (too few anchored lines to be confident)."""
+        toc_lines = [
+            "TABLE OF CONTENTS",
+            "",
+            "Section 1 ....... 1",
+            "Section 2 ....... 5",
+            "",
+        ]
+        body_lines = [
+            "Section 1. Definitions. As used herein.",
+            "",
+            "Section 2. The Loans. Subject to the terms.",
+            "",
+        ]
+        text = "\n".join(toc_lines + body_lines)
+        fence = TocFence(text)
+        # With only 2 dot-leader lines, should not meet the 5-anchor threshold
+        # The fence is conservative — it requires 5+ anchored lines
+        assert fence.ranges == []
+
+
+class TestTocFenceIntegration:
+    """Test TocFence integration with DocOutline parsing."""
+
+    def test_toc_entries_excluded_from_articles(self) -> None:
+        """ARTICLE headings in TOC should be excluded; body ARTICLE headings kept.
+
+        The body text must be > 3K chars from the TOC header to avoid
+        _is_toc_entry's Signal 1 (proximity to "TABLE OF CONTENTS") from
+        also rejecting body headings. This simulates a realistic document
+        where the TOC and body are separated by substantial content.
+        """
+        toc_lines = [
+            "TABLE OF CONTENTS",
+            "",
+            "ARTICLE I DEFINITIONS ....... 1",
+            "Section 1.01 Defined Terms ....... 1",
+            "Section 1.02 Other Provisions ....... 5",
+            "ARTICLE II THE CREDITS ....... 8",
+            "Section 2.01 Commitments ....... 8",
+            "Section 2.02 Loans ....... 12",
+            "ARTICLE III CONDITIONS ....... 20",
+            "Section 3.01 Initial Conditions ....... 20",
+            "Section 3.02 Each Credit Event ....... 22",
+            "",
+        ]
+        # Add enough preamble text to separate TOC from body by > 3K chars
+        # (so that _is_toc_entry's Signal 1 does not fire on body headings)
+        preamble = [
+            "",
+            "CREDIT AGREEMENT dated as of January 1, 2025 among ACME BORROWER LLC, "
+            "a Delaware limited liability company (the \"Borrower\"), the Lenders party "
+            "hereto from time to time, and BIG BANK N.A., as Administrative Agent. " * 10,
+            "",
+            "RECITALS",
+            "",
+            "WHEREAS, the Borrower has requested the Lenders to extend credit " * 15,
+            "",
+        ]
+        body_lines = [
+            "",
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            '1.01 Defined Terms. "Indebtedness" means all obligations of the Borrower. '
+            '"Consolidated EBITDA" means for any period, net income.',
+            "",
+            "1.02 Other Interpretive Provisions. Unless otherwise specified herein, "
+            "references to Sections refer to Sections of this Agreement.",
+            "",
+            "ARTICLE II",
+            "THE CREDITS",
+            "",
+            "2.01 The Commitments. Subject to the terms and conditions set forth herein, "
+            "each Lender severally agrees to make revolving credit loans.",
+            "",
+            "2.02 Loans and Borrowings. Each Loan shall be made as part of a Borrowing "
+            "consisting of Loans of the same Type and Class.",
+            "",
+            "ARTICLE III",
+            "CONDITIONS PRECEDENT",
+            "",
+            "3.01 Conditions of Initial Credit Event. The obligation of each Lender "
+            "to make its initial Loan hereunder is subject to satisfaction.",
+            "",
+        ]
+        text = "\n".join(toc_lines + preamble + body_lines)
+        outline = DocOutline.from_text(text)
+        # Should detect body articles, not TOC article listings
+        art_nums = [a.num for a in outline.articles]
+        assert 1 in art_nums
+        assert 2 in art_nums
+        assert 3 in art_nums
+        # Should not have duplicate articles from TOC
+        assert art_nums.count(1) == 1
+        assert art_nums.count(2) == 1
+
+    def test_toc_entries_excluded_from_sections(self) -> None:
+        """Section references in TOC should be excluded; body section headings kept."""
+        toc_lines = [
+            "TABLE OF CONTENTS",
+            "",
+            "ARTICLE I DEFINITIONS ....... 1",
+            "Section 1.01 Defined Terms ....... 1",
+            "Section 1.02 Other Provisions ....... 5",
+            "ARTICLE II THE CREDITS ....... 8",
+            "Section 2.01 Commitments ....... 8",
+            "Section 2.02 Loans ....... 12",
+            "ARTICLE III CONDITIONS ....... 20",
+            "Section 3.01 Initial Conditions ....... 20",
+            "",
+        ]
+        # Add preamble to separate TOC from body by > 3K chars
+        preamble = [
+            "",
+            "CREDIT AGREEMENT dated as of January 1, 2025 among ACME BORROWER LLC, "
+            "a Delaware limited liability company (the \"Borrower\"), the Lenders party "
+            "hereto from time to time, and BIG BANK N.A., as Administrative Agent. " * 10,
+            "",
+            "RECITALS",
+            "",
+            "WHEREAS, the Borrower has requested the Lenders to extend credit " * 15,
+            "",
+        ]
+        body_lines = [
+            "",
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            "Section 1.01 Defined Terms. As used in this Credit Agreement, the following "
+            "terms shall have the meanings specified below for purposes of this Agreement.",
+            "",
+            "Section 1.02 Other Interpretive Provisions. Unless otherwise specified herein.",
+            "",
+            "ARTICLE II",
+            "THE CREDITS",
+            "",
+            "Section 2.01 The Commitments. Subject to the terms and conditions set forth herein.",
+            "",
+            "Section 2.02 Loans and Borrowings. Each Loan shall be made as part of a Borrowing.",
+            "",
+            "ARTICLE III",
+            "CONDITIONS PRECEDENT",
+            "",
+            "Section 3.01 Conditions. The obligation of each Lender to make its initial Loan.",
+            "",
+        ]
+        text = "\n".join(toc_lines + preamble + body_lines)
+        outline = DocOutline.from_text(text)
+        # Sections should come from body, not TOC
+        sec_nums = [s.number for s in outline.sections]
+        assert "1.01" in sec_nums
+        assert "1.02" in sec_nums
+        assert "2.01" in sec_nums
+        assert "2.02" in sec_nums
+        # No duplicate sections
+        assert sec_nums.count("1.01") == 1
+
+    def test_no_toc_document_unchanged(self) -> None:
+        """Documents without a TOC should parse identically with TocFence."""
+        text = (
+            "ARTICLE I\n"
+            "DEFINITIONS\n\n"
+            '1.01 Defined Terms. "Indebtedness" means all obligations of the Borrower. '
+            '"Consolidated EBITDA" means for any period, net income.\n\n'
+            "1.02 Other Interpretive Provisions. Unless otherwise specified.\n\n"
+            "ARTICLE II\n"
+            "THE CREDITS\n\n"
+            "2.01 The Commitments. Subject to the terms and conditions set forth herein.\n\n"
+            "2.02 Loans and Borrowings. Each Loan shall be made as part of a Borrowing.\n\n"
+        )
+        outline = DocOutline.from_text(text)
+        assert len(outline.articles) >= 2
+        assert len(outline.sections) >= 4
+        # Fence should have no ranges
+        assert outline._toc_fence.ranges == []
+
+    def test_fence_does_not_affect_definition_extraction(self) -> None:
+        """Definitions should still be extracted correctly when TOC is present."""
+        toc_lines = [
+            "TABLE OF CONTENTS",
+            "",
+            "ARTICLE I DEFINITIONS ....... 1",
+            "Section 1.01 Defined Terms ....... 1",
+            "Section 1.02 Other Provisions ....... 5",
+            "ARTICLE II THE CREDITS ....... 8",
+            "Section 2.01 Commitments ....... 8",
+            "Section 2.02 Loans ....... 12",
+            "ARTICLE III CONDITIONS ....... 20",
+            "",
+        ]
+        # Add preamble to separate TOC from body by > 3K chars
+        preamble = [
+            "",
+            "CREDIT AGREEMENT dated as of January 1, 2025 among ACME BORROWER LLC, "
+            "a Delaware limited liability company (the \"Borrower\"), the Lenders party "
+            "hereto from time to time, and BIG BANK N.A., as Administrative Agent. " * 10,
+            "",
+            "RECITALS",
+            "",
+            "WHEREAS, the Borrower has requested the Lenders to extend credit " * 15,
+            "",
+        ]
+        body_lines = [
+            "",
+            "ARTICLE I",
+            "DEFINITIONS",
+            "",
+            'Section 1.01 Defined Terms. "Indebtedness" means all obligations of the '
+            'Borrower. "Consolidated EBITDA" means for any period, net income.',
+            "",
+            "ARTICLE II",
+            "THE CREDITS",
+            "",
+            "Section 2.01 The Commitments. Subject to the terms and conditions set forth herein.",
+            "",
+        ]
+        text = "\n".join(toc_lines + preamble + body_lines)
+        outline = DocOutline.from_text(text)
+        # Definitions should still be found from the body text
+        defn = outline.definition_span("Indebtedness")
+        assert defn is not None
+
+    def test_pipe_separated_toc(self) -> None:
+        """EDGAR HTML-style pipe-separated TOC should be handled by existing
+        _is_toc_entry Signal 4 (the fence may or may not catch it, but the
+        combination should work).
+
+        Body text must be > 3K from TOC header to avoid _is_toc_entry's
+        Signal 1 proximity rejection.
+        """
+        toc = (
+            "| TABLE OF CONTENTS |\n"
+            "| ARTICLE I | DEFINITIONS | 1 |\n"
+            "| Section 1.01 | Defined Terms | 1 |\n"
+            "| Section 1.02 | Other Provisions | 5 |\n"
+            "| ARTICLE II | THE CREDITS | 8 |\n"
+            "| Section 2.01 | Commitments | 8 |\n"
+            "| Section 2.02 | Loans | 12 |\n\n"
+        )
+        # Preamble to push body > 3K from TOC header
+        preamble = (
+            "CREDIT AGREEMENT dated as of January 1, 2025 among ACME BORROWER LLC, "
+            "a Delaware limited liability company (the \"Borrower\"), the Lenders party "
+            "hereto from time to time, and BIG BANK N.A., as Administrative Agent. " * 10
+            + "\n\n"
+            + "WHEREAS, the Borrower has requested the Lenders to extend credit " * 15
+            + "\n\n"
+        )
+        body = (
+            "ARTICLE I\n"
+            "DEFINITIONS\n\n"
+            '1.01 Defined Terms. "Indebtedness" means all obligations of the Borrower.\n\n'
+            "ARTICLE II\n"
+            "THE CREDITS\n\n"
+            "2.01 The Commitments. Subject to the terms and conditions.\n\n"
+        )
+        text = toc + preamble + body
+        outline = DocOutline.from_text(text)
+        # Should detect body articles, not TOC pipe-table entries
+        art_nums = [a.num for a in outline.articles]
+        assert 1 in art_nums
+        assert 2 in art_nums

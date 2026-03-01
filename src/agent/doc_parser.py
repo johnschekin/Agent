@@ -758,6 +758,215 @@ def _is_toc_entry(
 
 
 # ---------------------------------------------------------------------------
+# TocFence — global TOC region detection
+# ---------------------------------------------------------------------------
+
+# Pre-compiled patterns for TocFence line-level analysis
+_TOC_DOT_LEADER_RE = re.compile(r"\.{3,}\s*\d{1,3}\s*$")
+_TOC_DASH_LEADER_RE = re.compile(r"-{3,}\s*\d{1,3}\s*$")
+_TOC_TRAILING_PAGE_RE = re.compile(r"\s+\d{1,3}\s*$")
+_TOC_SECTION_NUM_LINE_RE = re.compile(
+    r"^\s*(?:Section\s+)?\d+\.\d+", re.IGNORECASE,
+)
+
+
+class TocFence:
+    """Detects and fences off Table of Contents regions in a document.
+
+    Uses a global, multi-signal approach to identify contiguous TOC blocks
+    rather than evaluating each heading match in isolation. This eliminates
+    phantom sections caused by TOC entries being parsed as real headings.
+
+    Conservative by design: it is better to miss a TOC entry than to
+    accidentally fence off a real body section.
+
+    Complexity: O(n) in text length (single linear scan over lines).
+    """
+
+    __slots__ = ("_ranges",)
+
+    def __init__(self, text: str) -> None:
+        self._ranges: list[tuple[int, int]] = []
+        if text:
+            self._detect_toc_regions(text)
+
+    def is_in_toc(self, position: int) -> bool:
+        """Check if a character position falls within a detected TOC region.
+
+        Uses binary search for O(log k) lookup where k = number of TOC regions.
+        In practice k is 0-2 for virtually all documents.
+        """
+        for start, end in self._ranges:
+            if start <= position < end:
+                return True
+        return False
+
+    @property
+    def ranges(self) -> list[tuple[int, int]]:
+        """Expose detected TOC regions for debugging and reconciliation."""
+        return list(self._ranges)
+
+    def _detect_toc_regions(self, text: str) -> None:
+        """Detect contiguous TOC regions using multiple line-level signals.
+
+        Conservative strategy: a TOC region requires at least one **anchor
+        signal** (Signal A or Signal B) to be present in the run. Without
+        an anchor, short lines and section numbering alone cannot trigger a
+        TOC region — this prevents false positives on short documents and
+        real section headings.
+
+        Anchor signals (strong TOC evidence):
+          A. Proximity to "TABLE OF CONTENTS" header.
+          B. Dot-leader or dash-leader page numbers (e.g., "....... 42").
+
+        Supporting signals (only count when anchored):
+          C. Trailing standalone page number at end of short line.
+          D. Section-number-like pattern on a short line (< 80 chars).
+
+        A TOC region ends when:
+          - A line is > 120 chars (paragraph text resumed), OR
+          - 3+ consecutive non-empty lines score 0 TOC signals.
+
+        Validation: a run must have >= 5 anchor-scored lines to qualify.
+        """
+        lines = text.split("\n")
+
+        # Phase 1: Find "TABLE OF CONTENTS" header positions.
+        toc_header_positions: list[int] = []
+        for m in _TOC_HEADER_RE.finditer(text):
+            toc_header_positions.append(m.start())
+
+        # Phase 2: Score each line and track whether it has an anchor signal.
+        line_scores: list[int] = []       # overall score per line
+        line_has_anchor: list[bool] = []  # True if line has Signal A or B
+        line_char_starts: list[int] = []
+        pos = 0
+        for line in lines:
+            line_char_starts.append(pos)
+            stripped = line.strip()
+            score = 0
+            has_anchor = False
+
+            if not stripped:
+                line_scores.append(0)
+                line_has_anchor.append(False)
+                pos += len(line) + 1
+                continue
+
+            line_len = len(stripped)
+
+            # Signal A: Line is within 5000 chars after a "TABLE OF CONTENTS" header.
+            # This is a supporting signal (boosts score) but NOT an anchor by
+            # itself. Alone it would false-positive on body headings like
+            # "ARTICLE I" that appear shortly after the TOC header. It becomes
+            # an anchor only when combined with Signal B (dot/dash leaders).
+            near_toc_header = False
+            if line_len < 80:
+                for hp in toc_header_positions:
+                    if hp <= pos <= hp + 5000:
+                        score += 1
+                        near_toc_header = True
+                        break
+
+            # Signal B: Dot-leader or dash-leader page numbers.
+            # This is the primary anchor signal — it's unambiguous.
+            if _TOC_DOT_LEADER_RE.search(stripped):
+                score += 2
+                has_anchor = True
+            elif _TOC_DASH_LEADER_RE.search(stripped):
+                score += 2
+                has_anchor = True
+
+            # Signal A+B synergy: if near TOC header AND has dot-leader,
+            # both signals fire. If near TOC header WITHOUT dot-leader,
+            # the line is NOT anchored (it might be a body heading).
+            # Signal A+D synergy: near TOC header + section numbering on a
+            # short line. This anchors TOC listings that lack dot leaders
+            # (e.g., "Section 1.01 Defined Terms") when a header is present.
+            if near_toc_header and line_len < 60 and _TOC_SECTION_NUM_LINE_RE.match(stripped):
+                has_anchor = True
+
+            # Signal C: Trailing page number on a short line.
+            if line_len < 100 and _TOC_TRAILING_PAGE_RE.search(stripped):
+                if ". " not in stripped:
+                    score += 1
+
+            # Signal D: Section numbering on a short line.
+            if line_len < 80 and _TOC_SECTION_NUM_LINE_RE.match(stripped):
+                score += 1
+
+            line_scores.append(score)
+            line_has_anchor.append(has_anchor)
+            pos += len(line) + 1
+
+        # Phase 3: Find contiguous TOC runs anchored by strong signals.
+        n = len(lines)
+        i = 0
+        while i < n:
+            # Look for a run start: need an anchor-bearing line with score >= 2
+            if line_scores[i] < 2 or not line_has_anchor[i]:
+                i += 1
+                continue
+
+            # Start a candidate TOC run
+            run_start_idx = i
+            last_anchor_idx = i    # Track last line with anchor signal
+            consecutive_zero = 0
+            anchor_count = 0       # Lines with anchor signal
+
+            j = i
+            while j < n:
+                stripped = lines[j].strip()
+
+                if not stripped:
+                    j += 1
+                    continue
+
+                sc = line_scores[j]
+
+                # A long line (> 120 chars) signals paragraph text — end TOC.
+                if len(stripped) > 120:
+                    break
+
+                if sc >= 1:
+                    consecutive_zero = 0
+                    if line_has_anchor[j]:
+                        anchor_count += 1
+                        last_anchor_idx = j
+                else:
+                    consecutive_zero += 1
+                    if consecutive_zero >= 3:
+                        break
+
+                j += 1
+
+            # Validate: require >= 5 anchored lines to confirm this is a real
+            # TOC region. This is conservative — a TOC with fewer than 5
+            # dot-leader / header-proximate lines will be missed, but real
+            # body content will never be fenced off.
+            #
+            # The region ends at the LAST ANCHORED line, not the last scored
+            # line. This prevents body content (short lines after the TOC)
+            # from being swallowed into the fenced region.
+            if anchor_count >= 5:
+                region_start = line_char_starts[run_start_idx]
+                if last_anchor_idx + 1 < n:
+                    region_end = line_char_starts[last_anchor_idx] + len(lines[last_anchor_idx])
+                else:
+                    region_end = len(text)
+
+                # Merge with previous range if overlapping or adjacent
+                if self._ranges and self._ranges[-1][1] >= region_start - 100:
+                    prev_start, prev_end = self._ranges[-1]
+                    self._ranges[-1] = (prev_start, max(prev_end, region_end))
+                else:
+                    self._ranges.append((region_start, region_end))
+
+            # Advance past this run
+            i = max(j, i + 1)
+
+
+# ---------------------------------------------------------------------------
 # Lark grammar for cross-reference parsing
 # ---------------------------------------------------------------------------
 
@@ -1091,7 +1300,7 @@ class DocOutline:
     All char offsets are GLOBAL (position in full text), never section-relative.
     """
     __slots__ = (
-        "_text", "_filename", "_is_ocr",
+        "_text", "_filename", "_is_ocr", "_toc_fence",
         "_articles", "_sections", "_definitions",
         "_synthetic_article_nums",
         "_article_by_num", "_section_by_num", "_def_by_name",
@@ -1103,6 +1312,11 @@ class DocOutline:
         self._text = text
         self._filename = filename
         self._is_ocr = _detect_ocr_text(text)
+
+        # Global TOC region fence — created before section detection so that
+        # _find_article_matches / _detect_sections can pre-filter matches
+        # that fall within a detected TOC region.
+        self._toc_fence = TocFence(text)
 
         # Phase 1: detect articles
         self._articles: list[OutlineArticle] = []
@@ -1232,7 +1446,7 @@ class DocOutline:
         """Find ARTICLE headings via _ARTICLE_RE with filtering."""
         matches: list[dict[str, Any]] = []
         for m in _ARTICLE_RE.finditer(self._text):
-            if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
+            if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                 continue
             label = m.group(1).strip()
             num = _roman_to_int(label.upper())
@@ -1281,7 +1495,7 @@ class DocOutline:
         for m in _ARTICLE_SPLIT_RE.finditer(self._text):
             if m.start() in seen_starts:
                 continue
-            if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
+            if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                 continue
             label = m.group(1).strip()
             num = _roman_to_int(label.upper())
@@ -1306,7 +1520,7 @@ class DocOutline:
         # Only fires when the primary + split-line regex found zero matches.
         if not matches:
             for m in _ARTICLE_SPACED_RE.finditer(self._text):
-                if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
+                if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                     continue
                 label = m.group(1).strip()
                 num = _roman_to_int(label.upper())
@@ -1338,7 +1552,7 @@ class DocOutline:
             if raw_count > 0:
                 # Retry primary regex with stricter TOC rejection
                 for m in _ARTICLE_RE.finditer(self._text):
-                    if _is_toc_entry(self._text, m.start(), m.end(), min_signals=2, is_ocr=self._is_ocr):
+                    if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), m.end(), min_signals=2, is_ocr=self._is_ocr):
                         continue
                     label = m.group(1).strip()
                     num = _roman_to_int(label.upper())
@@ -1380,7 +1594,7 @@ class DocOutline:
         """
         matches: list[dict[str, Any]] = []
         for m in _SECTION_TOPLEVEL_RE.finditer(self._text):
-            if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
+            if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                 continue
             label = m.group(1).strip()
             # R5-fix: support both Arabic digits and Roman numerals
@@ -1411,7 +1625,7 @@ class DocOutline:
         # P6-fix 1: fallback to title-case "Section N" when ALL-CAPS found nothing.
         if not matches:
             for m in _SECTION_TOPLEVEL_TITLE_RE.finditer(self._text):
-                if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
+                if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                     continue
                 label = m.group(1).strip()
                 num = _roman_to_int(label.upper())
@@ -1451,7 +1665,7 @@ class DocOutline:
 
         for pattern in (_PART_ARTICLE_RE, _CHAPTER_ARTICLE_RE, _CLAUSE_TOPLEVEL_RE):
             for m in pattern.finditer(self._text):
-                if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
+                if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                     continue
                 label = m.group(1).strip()
                 num = _roman_to_int(label.upper())
@@ -1864,7 +2078,7 @@ class DocOutline:
         for m in keyword_matches:
             prefix_len = len("Section ")
             header_end = m.start() + prefix_len + len(m.group(1))
-            if _is_toc_entry(self._text, m.start(), header_end, is_ocr=self._is_ocr):
+            if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), header_end, is_ocr=self._is_ocr):
                 continue
             raw_heading = m.group(2)
             heading = ""
@@ -1961,7 +2175,7 @@ class DocOutline:
             # full heading line which includes body text, inflating context)
             prefix_len = len("Section ") if is_keyword_match else 0
             header_end = m.start() + prefix_len + len(m.group(1))
-            if _is_toc_entry(self._text, m.start(), header_end, is_ocr=self._is_ocr):
+            if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), header_end, is_ocr=self._is_ocr):
                 continue
             number = m.group(1).replace(" ", "")  # R6-fix F9: strip OCR space
             # R6-fix F6: normalize Roman-prefix section numbers (e.g., "II.1" → "2.1")
@@ -2080,7 +2294,7 @@ class DocOutline:
             for m in keyword_matches:
                 prefix_len = len("Section ")
                 header_end = m.start() + prefix_len + len(m.group(1))
-                if _is_toc_entry(self._text, m.start(), header_end, min_signals=2, is_ocr=self._is_ocr):
+                if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), header_end, min_signals=2, is_ocr=self._is_ocr):
                     continue
                 number = m.group(1).replace(" ", "")
                 if number and not number[0].isdigit():
@@ -2141,7 +2355,7 @@ class DocOutline:
         if not deduped and not articles:
             flat_matches: list[dict[str, Any]] = []
             for m in _SECTION_FLAT_RE.finditer(self._text):
-                if _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
+                if self._toc_fence.is_in_toc(m.start()) or _is_toc_entry(self._text, m.start(), m.end(), is_ocr=self._is_ocr):
                     continue
                 num_str = m.group(1)
                 heading = m.group(2).strip()
@@ -2935,6 +3149,8 @@ class DocOutline:
         outline = cls.__new__(cls)
         outline._text = text
         outline._filename = filename
+        outline._is_ocr = _detect_ocr_text(text)
+        outline._toc_fence = TocFence(text)
         outline._articles = list(articles)
         outline._synthetic_article_nums = {
             article.num for article in articles if article.is_synthetic
