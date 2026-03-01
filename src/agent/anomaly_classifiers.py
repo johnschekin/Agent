@@ -348,11 +348,13 @@ class P0MultiDocAwsClassifier:
 
 
 class P1TocClassifier:
-    """TOC/body confusion — very short context text for section_without_clauses.
+    """TOC/body confusion — heading looks like a TOC artifact, not real content.
 
-    Excludes headings that match more specific classifiers (reserved,
-    definition, exhibit, boilerplate) so those can be caught at their
-    own priority level.
+    Only matches headings that are genuinely TOC-like: empty headings,
+    bare numbers/dotted numbers (e.g. "1.01", "2"), or very short
+    non-alphabetic headings.  Most short headings (e.g. "Solvency",
+    "Reinstatement") are legitimate section titles and should fall
+    through to L2SingleParaClassifier instead.
     """
 
     rule_id = "P1_toc"
@@ -361,11 +363,18 @@ class P1TocClassifier:
 
     def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
         ctx = _ctx(anomaly)
+        if not ctx:
+            # Empty heading is suspicious — might be a TOC artifact
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P1",
+                confidence=0.60,
+                rationale="Empty section heading — possible TOC artifact",
+            )
         if len(ctx) >= 30:
             return None
-        if not ctx:
-            return None
-        # Don't steal from more-specific classifiers that run later
+        # Don't steal from more-specific classifiers
         if _RE_RESERVED.search(ctx):
             return None
         if _RE_DEFINITION.search(ctx):
@@ -374,14 +383,29 @@ class P1TocClassifier:
             return None
         if _RE_BOILERPLATE.search(ctx):
             return None
-        return ClassifierResult(
-            matched=True,
-            diagnosis_category="parser_error",
-            diagnosis_subcategory="P1",
-            confidence=0.60,
-            rationale=f"Very short context ({len(ctx)} chars) suggests "
-            f"TOC entry parsed as section: '{ctx}'",
-        )
+        # Only classify as P1 if heading looks like a TOC entry:
+        # bare numbers, dotted numbers, or very short non-word headings
+        stripped = ctx.strip()
+        # Bare number or dotted number (e.g., "1.01", "2", "10.3")
+        if re.match(r'^[\d.]+$', stripped):
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P1",
+                confidence=0.70,
+                rationale=f"Bare number heading suggests TOC entry: '{ctx}'",
+            )
+        # Very short non-alphabetic heading (< 5 chars)
+        if len(stripped) < 5 and stripped and not stripped[0].isalpha():
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P1",
+                confidence=0.60,
+                rationale=f"Very short non-alpha heading suggests TOC entry: '{ctx}'",
+            )
+        # Otherwise, this is likely a legitimate short section heading
+        return None
 
 
 class L1ReservedClassifier:
@@ -431,12 +455,16 @@ class L6DefinitionClassifier:
 class L2SingleParaClassifier:
     """Single-paragraph section — no clause labels found in context.
 
+    Runs at priority 55 (before P1 at 60) so that legitimate short
+    section headings like "Solvency" or "Reinstatement" are classified
+    as L2 first, leaving P1 to catch only genuine TOC artifacts.
+
     Excludes headings that match more specific classifiers (boilerplate,
     exhibit) so those can be caught at their own priority level.
     """
 
     rule_id = "L2_single_para"
-    priority = 80
+    priority = 55
     metric_type = "section_without_clauses"
 
     def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
