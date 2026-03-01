@@ -520,6 +520,85 @@ def _detect_preamble_inline_enums(
     return set()
 
 
+# Regex for detecting cross-reference anchors on a line (for inline xref enum
+# detection).  Matches "Section X.Y", "clause", "paragraph", "definition of".
+_XREF_INLINE_ANCHOR_RE = re.compile(
+    r"(?:Section|Sections|SECTION|SECTIONS|§|Sec\.)\s+\d+(?:\.\d+)*"
+    r"|(?:clause|clauses|paragraph|paragraphs)\s+"
+    r"|definition\s+of\s+",
+    re.IGNORECASE,
+)
+
+
+def _detect_inline_xref_enums(
+    matches: list[EnumeratorMatch],
+    text: str,
+    line_starts: list[int],
+) -> set[int]:
+    """Detect inline enumerators on the same line as a cross-reference anchor.
+
+    Catches patterns like:
+      - ``Section 6.1(b), (c), (d), and (n)``
+      - ``pursuant to clauses (9) or (11) and (26)``
+      - ``definition of "Permitted Liens" clauses (3), (7) and (14)``
+
+    Unlike ``_detect_inline_enums()``, this function does NOT require pure
+    connector text between enumerators — it allows arbitrary prose as long as
+    a cross-reference anchor (Section X.Y, clause, paragraph, definition of)
+    appears somewhere on the same line.
+
+    Guards against false positives:
+      - An enumerator at the START of its line (preceded only by whitespace)
+        is NOT marked as xref — it is a genuine structural clause start.
+      - An enumerator that is **anchored** (at line start or after a hard
+        boundary like ``:`` or ``.``) is NOT marked as xref — it indicates
+        a genuine structural clause beginning mid-line.
+      - Lines with only 1 enumerator match are skipped.
+
+    Returns:
+        Set of positions that should be marked as xref.
+    """
+    inline_xref_positions: set[int] = set()
+
+    # Group matches by line number
+    by_line: dict[int, list[EnumeratorMatch]] = {}
+    for em in matches:
+        line_idx = bisect.bisect_right(line_starts, em.position) - 1
+        by_line.setdefault(line_idx, []).append(em)
+
+    for line_idx, line_matches in by_line.items():
+        if len(line_matches) < 2:
+            continue
+
+        # Extract the full line text
+        line_start = line_starts[line_idx]
+        if line_idx + 1 < len(line_starts):
+            line_end = line_starts[line_idx + 1]
+        else:
+            line_end = len(text)
+        line_text = text[line_start:line_end]
+
+        # Check if the line contains a cross-reference anchor
+        if not _XREF_INLINE_ANCHOR_RE.search(line_text):
+            continue
+
+        # Mark non-line-start, non-anchored enumerators on this line as xref
+        for em in line_matches:
+            # Check if the enumerator is at the start of its line
+            # (preceded only by whitespace/indent).
+            text_before_on_line = text[line_start:em.position]
+            if text_before_on_line.strip() == "":
+                # Enumerator is at line start — structural clause, skip
+                continue
+            # Skip anchored enumerators — they are after a hard boundary
+            # (e.g., ": (a)" or ". (a)") which indicates structural clause start
+            if em.is_anchored:
+                continue
+            inline_xref_positions.add(em.position)
+
+    return inline_xref_positions
+
+
 # ---------------------------------------------------------------------------
 # Inline disambiguation (Phase 1)
 # ---------------------------------------------------------------------------
@@ -1695,6 +1774,10 @@ def parse_clauses(
         raw_matches, text, line_starts, depth_overrides,
     )
     inline_positions |= preamble_positions
+
+    # Step 2.7: Detect inline cross-reference enumerations
+    inline_xref_positions = _detect_inline_xref_enums(raw_matches, text, line_starts)
+    inline_positions |= inline_xref_positions
 
     # Step 3: Build tree via stack-walk with inline disambiguation
     mutable_nodes = _build_tree(

@@ -22,6 +22,7 @@ from agent.clause_parser import (
     ClauseNode,
     ClauseTree,
     EnumeratorMatch,
+    _detect_inline_xref_enums,
     _detect_preamble_inline_enums,
     _detect_section_depth_overrides,
     parse_clauses,
@@ -1975,4 +1976,110 @@ class TestPreambleInlineEnums:
         )
         assert len(result) == 0, (
             "No alpha (a) present — should return empty set"
+        )
+
+
+# ===========================================================================
+# Inline cross-reference enumeration detection (Step 2.7)
+# ===========================================================================
+
+
+class TestInlineXrefEnums:
+    """Tests for _detect_inline_xref_enums: enumerators on same line as xref anchor."""
+
+    def test_inline_xref_section_list_on_same_line(self) -> None:
+        """Section 6.1(b), (c), (d), and (n) — (b),(c),(d),(n) xref; (a) on next line NOT."""
+        text = (
+            "text Section 6.1(b), (c), (d), and (n) more text\n"
+            "(a) Real clause starts here with substantive content.\n"
+        )
+        nodes = parse_clauses(text)
+        # (a) on a new line should be structural, not xref
+        node_a = next((n for n in nodes if n.label.strip() == "(a)"), None)
+        assert node_a is not None, "Should find (a) node"
+        assert not node_a.xref_suspected, "(a) at line start should NOT be xref"
+
+        # (b), (c), (d), (n) should all be xref
+        for lbl in ["(b)", "(c)", "(d)", "(n)"]:
+            node = next((n for n in nodes if n.label.strip() == lbl), None)
+            if node is not None:
+                assert node.xref_suspected, f"{lbl} on xref line should be xref_suspected"
+
+    def test_inline_xref_clause_reference(self) -> None:
+        """'pursuant to clauses (9) or (11) and (26)' — (9),(11),(26) should be xref."""
+        text = (
+            "pursuant to clauses 5.1(9) or (11) and (26) of definition thereof\n"
+            "(a) The Borrower shall comply with the requirements.\n"
+        )
+        nodes = parse_clauses(text)
+        # (a) on a new line should be structural
+        node_a = next((n for n in nodes if n.label.strip() == "(a)"), None)
+        assert node_a is not None, "Should find (a) node"
+        assert not node_a.xref_suspected, "(a) at line start should NOT be xref"
+
+        # (9), (11), (26) should be xref
+        for lbl in ["(9)", "(11)", "(26)"]:
+            node = next((n for n in nodes if n.label.strip() == lbl), None)
+            if node is not None:
+                assert node.xref_suspected, f"{lbl} should be xref_suspected"
+
+    def test_inline_xref_definition_of(self) -> None:
+        """'definition of "Permitted Liens" clauses (3), (7) and (14)' — xref."""
+        text = (
+            'definition of "Permitted Liens" clauses (3), (7) and (14)\n'
+            "(a) Real clause starts here with substantive content.\n"
+        )
+        nodes = parse_clauses(text)
+        for lbl in ["(3)", "(7)", "(14)"]:
+            node = next((n for n in nodes if n.label.strip() == lbl), None)
+            if node is not None:
+                assert node.xref_suspected, f"{lbl} should be xref_suspected"
+
+    def test_no_inline_xref_without_anchor(self) -> None:
+        """No Section/clause anchor on line — NOT xref."""
+        text = (
+            "(a) First clause body text about obligations.\n"
+            "(b) Second clause body text about conditions.\n"
+        )
+        nodes = parse_clauses(text)
+        for n in nodes:
+            assert not n.xref_suspected, (
+                f"Node {n.id} ({n.label.strip()}) should NOT be xref without anchor"
+            )
+
+    def test_line_start_not_marked_xref(self) -> None:
+        """(a) at line start should NOT be xref even if Section ref on same line."""
+        text = "\n(a) The Borrower shall pay Section 2.14(b) amounts as required.\n"
+        nodes = parse_clauses(text)
+        node_a = next((n for n in nodes if n.label.strip() == "(a)"), None)
+        assert node_a is not None, "Should find (a) node"
+        assert not node_a.xref_suspected, (
+            "(a) at line start should NOT be xref even with Section ref on line"
+        )
+        # (b) after Section 2.14 should be xref
+        node_b = next((n for n in nodes if n.label.strip() == "(b)"), None)
+        if node_b is not None:
+            assert node_b.xref_suspected, "(b) after Section 2.14 should be xref"
+
+    def test_detect_function_direct(self) -> None:
+        """Direct unit test of _detect_inline_xref_enums function."""
+        text = "condition in Section 6.1(b), (c), (d), and (n) more text\n"
+        raw_matches = scan_enumerators(text, deduplicate_alpha_roman=False)
+        line_starts = compute_line_starts(text)
+
+        result = _detect_inline_xref_enums(raw_matches, text, line_starts)
+        # All enumerators on this line should be xref (none at line start)
+        assert len(result) >= 2, (
+            f"Expected at least 2 xref positions, got {len(result)}: {result}"
+        )
+
+    def test_single_match_on_line_skipped(self) -> None:
+        """A line with only 1 enumerator should not be marked as xref."""
+        text = "See Section 6.1(b) for details about the provision.\n"
+        raw_matches = scan_enumerators(text, deduplicate_alpha_roman=False)
+        line_starts = compute_line_starts(text)
+
+        result = _detect_inline_xref_enums(raw_matches, text, line_starts)
+        assert len(result) == 0, (
+            f"Single match on line should not be marked: {result}"
         )
