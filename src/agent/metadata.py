@@ -834,6 +834,123 @@ def extract_admin_agent(text: str) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Law firm suffix regex (shared by counsel extraction functions)
+# ---------------------------------------------------------------------------
+
+_LAW_FIRM_SUFFIX_RE = re.compile(
+    r'([A-Z][A-Za-z\',.\-]+(?:\s+(?:&\s+)?[A-Z][A-Za-z\',.\-]+)*)'
+    r'\s+(LLP|L\.L\.P\.|P\.C\.|PLLC|PLC)\b',
+)
+
+
+def extract_borrower_counsel(text: str) -> dict[str, str | None]:
+    """Extract borrower counsel (law firm) from the conditions precedent.
+
+    Searches the full document for "opinion" or "legal opinion" language
+    near a law firm suffix (LLP, L.L.P., P.C., PLLC, PLC), which
+    typically appears in Section 4.01, 5.01, 5.02, or 6.01.
+
+    Returns dict with 'borrower_counsel' and 'borrower_counsel_confidence'.
+    """
+    # Pattern: "opinion" ... "of"/"from" ... firm name + suffix
+    # We search for opinion/legal opinion, then look for "of" or "from"
+    # followed by a firm name ending in a law firm suffix.
+    pat_opinion = re.compile(
+        r'(?:legal\s+)?opinions?\b'
+        r'.{0,200}?'  # up to 200 chars between "opinion" and the firm
+        r'(?:of|from)\s+'
+        r'(?:\([a-zA-Z0-9]+\)\s+)?'   # optional enumeration like (i), (a), (A)
+        r'([A-Z][A-Za-z\',.\-]+(?:\s+(?:&\s+)?[A-Z][A-Za-z\',.\-]+)*)'
+        r'\s+(LLP|L\.L\.P\.|P\.C\.|PLLC|PLC)\b',
+        re.DOTALL,
+    )
+
+    for m in pat_opinion.finditer(text):
+        firm_name = re.sub(r'\s+', ' ', m.group(1).strip())
+        suffix = m.group(2).strip()
+        full_name = f"{firm_name} {suffix}"
+
+        # Sanity checks: firm name should be reasonable length
+        if len(firm_name) < 3 or len(firm_name) > 100:
+            continue
+
+        # Skip if the firm name looks like noise (all lowercase, very short)
+        if firm_name == firm_name.lower():
+            continue
+
+        return {
+            "borrower_counsel": full_name,
+            "borrower_counsel_confidence": 0.85,
+        }
+
+    return {
+        "borrower_counsel": None,
+        "borrower_counsel_confidence": 0.0,
+    }
+
+
+def extract_agent_counsel(text: str) -> dict[str, str | None]:
+    """Extract agent counsel (law firm) from the notice section.
+
+    Searches for "Administrative Agent" in the notice/miscellaneous
+    section context, then finds the nearest "with a copy to" followed
+    by a law firm name with suffix (LLP, L.L.P., P.C., PLLC, PLC).
+
+    Returns dict with 'agent_counsel' and 'agent_counsel_confidence'.
+    """
+    # Strategy: find all occurrences of "Administrative Agent" in the
+    # latter half of the document (notice sections are near the end),
+    # then look for "with a copy to" within 2000 chars after each,
+    # then extract the law firm name.
+
+    # Search in the latter 60% of the document (notice sections are
+    # typically in Articles 9-11, near the end)
+    search_start = len(text) * 2 // 5
+    search_text = text[search_start:]
+
+    pat_admin_agent = re.compile(
+        r'Administrative\s+Agent',
+        re.IGNORECASE,
+    )
+
+    pat_copy_to = re.compile(
+        r'[Ww]ith\s+a\s+copy\s+to\b'
+        r'(?:\s*\([^)]*\))?\s*'   # optional parenthetical like "(which shall not constitute notice)"
+        r':?\s*'
+        r'([A-Z][A-Za-z\',.\-]+(?:\s+(?:&\s+)?[A-Z][A-Za-z\',.\-]+)*)'
+        r'\s+(LLP|L\.L\.P\.|P\.C\.|PLLC|PLC)\b',
+    )
+
+    for aa_match in pat_admin_agent.finditer(search_text):
+        # Look for "with a copy to" within 2000 chars after "Administrative Agent"
+        window_start = aa_match.end()
+        window_end = min(window_start + 2000, len(search_text))
+        window = search_text[window_start:window_end]
+
+        copy_match = pat_copy_to.search(window)
+        if copy_match:
+            firm_name = re.sub(r'\s+', ' ', copy_match.group(1).strip())
+            suffix = copy_match.group(2).strip()
+            full_name = f"{firm_name} {suffix}"
+
+            # Sanity checks
+            if len(firm_name) < 3 or len(firm_name) > 100:
+                continue
+            if firm_name == firm_name.lower():
+                continue
+
+            return {
+                "agent_counsel": full_name,
+                "agent_counsel_confidence": 0.80,
+            }
+
+    return {
+        "agent_counsel": None,
+        "agent_counsel_confidence": 0.0,
+    }
+
+
 def extract_effective_date(text: str) -> dict[str, str | None]:
     """Extract the effective/closing date from the title page.
 

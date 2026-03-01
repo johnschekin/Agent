@@ -32,7 +32,9 @@ from agent.html_utils import normalize_html, strip_html
 from agent.materialized_features import build_clause_feature, build_section_feature
 from agent.metadata import (
     extract_admin_agent,
+    extract_agent_counsel,
     extract_borrower,
+    extract_borrower_counsel,
     extract_effective_date,
     extract_facility_sizes,
     extract_filing_date,
@@ -326,6 +328,10 @@ def process_document_text(
             "path": path_or_key,
             "borrower": company_name,
             "admin_agent": "",
+            "borrower_counsel": None,
+            "borrower_counsel_confidence": 0.0,
+            "agent_counsel": None,
+            "agent_counsel_confidence": 0.0,
             "facility_size_mm": None,
             "facility_confidence": "none",
             "closing_ebitda_mm": None,
@@ -476,6 +482,9 @@ def process_document_text(
     effective_date = normalize_date_value(effective_date_info.get("closing_date"))
     filing_date = normalize_date_value(extract_filing_date(filename))
 
+    borrower_counsel_info = extract_borrower_counsel(normalized_text)
+    agent_counsel_info = extract_agent_counsel(normalized_text)
+
     # Step 10: Build document record
     doc_record = {
         "doc_id": doc_id,
@@ -484,6 +493,10 @@ def process_document_text(
         "path": path_or_key,
         "borrower": borrower,
         "admin_agent": admin_agent,
+        "borrower_counsel": borrower_counsel_info.get("borrower_counsel"),
+        "borrower_counsel_confidence": borrower_counsel_info.get("borrower_counsel_confidence", 0.0),
+        "agent_counsel": agent_counsel_info.get("agent_counsel"),
+        "agent_counsel_confidence": agent_counsel_info.get("agent_counsel_confidence", 0.0),
         "facility_size_mm": facility_size_mm,
         "facility_confidence": facility_confidence,
         "closing_ebitda_mm": closing_ebitda_mm,
