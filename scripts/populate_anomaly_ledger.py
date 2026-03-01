@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Enumerate every structural anomaly from corpus.duckdb into the anomaly ledger.
 
-For each of the 4 key metrics (clause_sibling_gap, section_without_clauses,
-article_numbering_gap, article_without_sections), generates one row per anomaly
-instance with a stable fingerprint for cross-rebuild reconciliation.
+For each of the 11 metrics (clause_sibling_gap, section_without_clauses,
+article_numbering_gap, article_without_sections, alpha_not_starting_at_a,
+heading_bleed, bad_borrower, missing_borrower, borrower_no_suffix,
+missing_facility, missing_ebitda), generates one row per anomaly instance
+with a stable fingerprint for cross-rebuild reconciliation.
 
 Modes:
   --enumerate  (default) Fresh population — enumerate all anomalies, insert into ledger
@@ -386,6 +388,335 @@ def _enumerate_articles_without_sections(
     return anomalies
 
 
+def _enumerate_alpha_not_starting_at_a(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate sections where structural alpha clauses at depth=1 don't start at (a).
+
+    For each section with alpha clauses at depth=1, check if the first clause
+    (by span_start) starts at '(a)'. If not, emit one anomaly per section.
+    """
+    print("  Enumerating alpha_not_starting_at_a anomalies...", file=sys.stderr)
+
+    rows = corpus.execute("""
+        WITH first_alpha AS (
+            SELECT doc_id, section_number,
+                   FIRST(label ORDER BY span_start) AS first_label
+            FROM clauses
+            WHERE is_structural = true AND level_type = 'alpha' AND depth = 1
+            GROUP BY doc_id, section_number
+        )
+        SELECT doc_id, section_number, first_label
+        FROM first_alpha
+        WHERE first_label != '(a)'
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for doc_id, section_number, first_label in rows:
+        fp = f"{doc_id}::{section_number}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("alpha_not_starting_at_a", fp),
+            "fingerprint": fp,
+            "metric_type": "alpha_not_starting_at_a",
+            "doc_id": doc_id,
+            "section_number": section_number,
+            "clause_id": None,
+            "article_num": None,
+            "parent_id": None,
+            "level_type": "alpha",
+            "gap_size": None,
+            "expected_ordinal": 1,
+            "actual_ordinal": _label_ordinal(first_label, "alpha"),
+            "label": first_label,
+            "context_text": _truncate(f"First alpha clause is {first_label}, expected (a)"),
+        })
+
+    print(f"    Found {len(anomalies):,} alpha_not_starting_at_a anomalies", file=sys.stderr)
+    return anomalies
+
+
+def _enumerate_heading_bleed(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate sections where heading text contains body-language signals.
+
+    Detects headings that start with articles/conjunctions (The, Each, Any, etc.)
+    or contain contractual verbs/adverbs (shall, means, herein, hereby, hereinafter).
+    These suggest body text leaked into the heading field.
+    """
+    print("  Enumerating heading_bleed anomalies...", file=sys.stderr)
+
+    # Words that should not start a heading
+    start_words = [
+        "The", "Each", "Any", "All", "For", "Such",
+        "With", "If", "No", "In", "On", "At",
+    ]
+    # Build SQL LIKE patterns for starts-with check (case-insensitive via LOWER)
+    start_conditions = " OR ".join(
+        f"LOWER(TRIM(s.heading)) LIKE '{w.lower()} %'" for w in start_words
+    )
+    # Body-language keywords that can appear anywhere in the heading
+    body_keywords = ["shall", "means", "herein", "hereby", "hereinafter"]
+    body_conditions = " OR ".join(
+        f"LOWER(s.heading) LIKE '%{kw}%'" for kw in body_keywords
+    )
+
+    rows = corpus.execute(f"""
+        SELECT s.doc_id, s.section_number, s.heading, s.article_num
+        FROM sections s
+        WHERE s.heading IS NOT NULL
+          AND TRIM(s.heading) != ''
+          AND ({start_conditions} OR {body_conditions})
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for doc_id, section_number, heading, article_num in rows:
+        fp = f"{doc_id}::{section_number}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("heading_bleed", fp),
+            "fingerprint": fp,
+            "metric_type": "heading_bleed",
+            "doc_id": doc_id,
+            "section_number": section_number,
+            "clause_id": None,
+            "article_num": article_num,
+            "parent_id": None,
+            "level_type": None,
+            "gap_size": None,
+            "expected_ordinal": None,
+            "actual_ordinal": None,
+            "label": None,
+            "context_text": _truncate(heading),
+        })
+
+    print(f"    Found {len(anomalies):,} heading_bleed anomalies", file=sys.stderr)
+    return anomalies
+
+
+def _enumerate_bad_borrower(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate documents where the borrower name matches bad patterns.
+
+    Catches:
+    - Length <= 2 chars
+    - Starts with AGREEMENT or CREDIT
+    - Contains contextual words (among, between, dated, as of)
+    - Contains role descriptors (lender, agent)
+    - Is a noise word (the, each, collectively, S)
+    - Contains 'debtor' or 'be merged'
+    """
+    print("  Enumerating bad_borrower anomalies...", file=sys.stderr)
+
+    rows = corpus.execute("""
+        SELECT doc_id, borrower
+        FROM documents
+        WHERE borrower IS NOT NULL
+          AND TRIM(borrower) != ''
+          AND (
+              LENGTH(TRIM(borrower)) <= 2
+              OR LOWER(TRIM(borrower)) LIKE 'agreement%'
+              OR LOWER(TRIM(borrower)) LIKE 'credit%'
+              OR LOWER(borrower) LIKE '%among%'
+              OR LOWER(borrower) LIKE '%between%'
+              OR LOWER(borrower) LIKE '%dated%'
+              OR LOWER(borrower) LIKE '%as of%'
+              OR LOWER(borrower) LIKE '%lender%'
+              OR LOWER(borrower) LIKE '%agent%'
+              OR LOWER(TRIM(borrower)) IN ('the', 'each', 'collectively', 's')
+              OR LOWER(borrower) LIKE '%debtor%'
+              OR LOWER(borrower) LIKE '%be merged%'
+          )
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for doc_id, borrower in rows:
+        fp = f"{doc_id}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("bad_borrower", fp),
+            "fingerprint": fp,
+            "metric_type": "bad_borrower",
+            "doc_id": doc_id,
+            "section_number": None,
+            "clause_id": None,
+            "article_num": None,
+            "parent_id": None,
+            "level_type": None,
+            "gap_size": None,
+            "expected_ordinal": None,
+            "actual_ordinal": None,
+            "label": None,
+            "context_text": _truncate(borrower),
+        })
+
+    print(f"    Found {len(anomalies):,} bad_borrower anomalies", file=sys.stderr)
+    return anomalies
+
+
+def _enumerate_missing_borrower(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate documents where borrower is NULL or empty."""
+    print("  Enumerating missing_borrower anomalies...", file=sys.stderr)
+
+    rows = corpus.execute("""
+        SELECT doc_id
+        FROM documents
+        WHERE borrower IS NULL
+           OR borrower = ''
+           OR TRIM(borrower) = ''
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for (doc_id,) in rows:
+        fp = f"{doc_id}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("missing_borrower", fp),
+            "fingerprint": fp,
+            "metric_type": "missing_borrower",
+            "doc_id": doc_id,
+            "section_number": None,
+            "clause_id": None,
+            "article_num": None,
+            "parent_id": None,
+            "level_type": None,
+            "gap_size": None,
+            "expected_ordinal": None,
+            "actual_ordinal": None,
+            "label": None,
+            "context_text": None,
+        })
+
+    print(f"    Found {len(anomalies):,} missing_borrower anomalies", file=sys.stderr)
+    return anomalies
+
+
+def _enumerate_borrower_no_suffix(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate documents where borrower lacks a corporate suffix.
+
+    Checks for common corporate suffixes: LLC, Inc., Corp, Corporation, Ltd,
+    Limited, LP, L.P., Co., Company, PLC, Holdings, Group, Trust, Fund,
+    Partners, N.V., S.A., GmbH, N.A.
+    """
+    print("  Enumerating borrower_no_suffix anomalies...", file=sys.stderr)
+
+    suffixes = [
+        "LLC", "Inc.", "Inc", "Corp", "Corporation", "Ltd", "Limited",
+        "LP", "L.P.", "Co.", "Company", "PLC", "Holdings", "Group",
+        "Trust", "Fund", "Partners", "N.V.", "S.A.", "GmbH", "N.A.",
+    ]
+    # Build NOT LIKE conditions — borrower must NOT end with any suffix
+    # Use case-insensitive matching
+    suffix_conditions = " AND ".join(
+        f"LOWER(TRIM(borrower)) NOT LIKE '%{s.lower()}'" for s in suffixes
+    )
+
+    rows = corpus.execute(f"""
+        SELECT doc_id, borrower
+        FROM documents
+        WHERE borrower IS NOT NULL
+          AND TRIM(borrower) != ''
+          AND ({suffix_conditions})
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for doc_id, borrower in rows:
+        fp = f"{doc_id}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("borrower_no_suffix", fp),
+            "fingerprint": fp,
+            "metric_type": "borrower_no_suffix",
+            "doc_id": doc_id,
+            "section_number": None,
+            "clause_id": None,
+            "article_num": None,
+            "parent_id": None,
+            "level_type": None,
+            "gap_size": None,
+            "expected_ordinal": None,
+            "actual_ordinal": None,
+            "label": None,
+            "context_text": _truncate(borrower),
+        })
+
+    print(f"    Found {len(anomalies):,} borrower_no_suffix anomalies", file=sys.stderr)
+    return anomalies
+
+
+def _enumerate_missing_facility(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate documents where facility_size_mm is NULL."""
+    print("  Enumerating missing_facility anomalies...", file=sys.stderr)
+
+    rows = corpus.execute("""
+        SELECT doc_id, borrower
+        FROM documents
+        WHERE facility_size_mm IS NULL
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for doc_id, borrower in rows:
+        fp = f"{doc_id}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("missing_facility", fp),
+            "fingerprint": fp,
+            "metric_type": "missing_facility",
+            "doc_id": doc_id,
+            "section_number": None,
+            "clause_id": None,
+            "article_num": None,
+            "parent_id": None,
+            "level_type": None,
+            "gap_size": None,
+            "expected_ordinal": None,
+            "actual_ordinal": None,
+            "label": None,
+            "context_text": _truncate(borrower),
+        })
+
+    print(f"    Found {len(anomalies):,} missing_facility anomalies", file=sys.stderr)
+    return anomalies
+
+
+def _enumerate_missing_ebitda(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate documents where closing_ebitda_mm is NULL."""
+    print("  Enumerating missing_ebitda anomalies...", file=sys.stderr)
+
+    rows = corpus.execute("""
+        SELECT doc_id, borrower
+        FROM documents
+        WHERE closing_ebitda_mm IS NULL
+    """).fetchall()
+
+    anomalies: list[AnomalyRow] = []
+    for doc_id, borrower in rows:
+        fp = f"{doc_id}"
+        anomalies.append({
+            "anomaly_id": _anomaly_id("missing_ebitda", fp),
+            "fingerprint": fp,
+            "metric_type": "missing_ebitda",
+            "doc_id": doc_id,
+            "section_number": None,
+            "clause_id": None,
+            "article_num": None,
+            "parent_id": None,
+            "level_type": None,
+            "gap_size": None,
+            "expected_ordinal": None,
+            "actual_ordinal": None,
+            "label": None,
+            "context_text": _truncate(borrower),
+        })
+
+    print(f"    Found {len(anomalies):,} missing_ebitda anomalies", file=sys.stderr)
+    return anomalies
+
+
 def _enumerate_all_anomalies(
     corpus: duckdb.DuckDBPyConnection,
 ) -> list[AnomalyRow]:
@@ -395,6 +726,13 @@ def _enumerate_all_anomalies(
     all_anomalies.extend(_enumerate_sections_without_clauses(corpus))
     all_anomalies.extend(_enumerate_article_numbering_gaps(corpus))
     all_anomalies.extend(_enumerate_articles_without_sections(corpus))
+    all_anomalies.extend(_enumerate_alpha_not_starting_at_a(corpus))
+    all_anomalies.extend(_enumerate_heading_bleed(corpus))
+    all_anomalies.extend(_enumerate_bad_borrower(corpus))
+    all_anomalies.extend(_enumerate_missing_borrower(corpus))
+    all_anomalies.extend(_enumerate_borrower_no_suffix(corpus))
+    all_anomalies.extend(_enumerate_missing_facility(corpus))
+    all_anomalies.extend(_enumerate_missing_ebitda(corpus))
     return all_anomalies
 
 
@@ -468,6 +806,13 @@ METRIC_TYPES = [
     "section_without_clauses",
     "article_numbering_gap",
     "article_without_sections",
+    "alpha_not_starting_at_a",
+    "heading_bleed",
+    "bad_borrower",
+    "missing_borrower",
+    "borrower_no_suffix",
+    "missing_facility",
+    "missing_ebitda",
 ]
 
 
