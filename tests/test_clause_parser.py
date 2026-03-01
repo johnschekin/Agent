@@ -22,6 +22,7 @@ from agent.clause_parser import (
     ClauseNode,
     ClauseTree,
     EnumeratorMatch,
+    _detect_section_depth_overrides,
     parse_clauses,
     resolve_path,
     scan_enumerators,
@@ -1379,3 +1380,138 @@ class TestCapsRomanDisambiguation:
                 assert node.level_type == "caps", (
                     f"({label}) should be caps, got {node.level_type}"
                 )
+
+
+# ===========================================================================
+# Phase 5-1: Basket section depth overrides (roman at depth 1)
+# ===========================================================================
+
+
+class TestBasketSectionDepthOverrides:
+    """Tests for _detect_section_depth_overrides and its integration in parse_clauses."""
+
+    def test_all_roman_basket_section_gets_depth_1(self) -> None:
+        """When all anchored enumerators are roman with >50 char bodies, roman gets depth 1."""
+        text = (
+            "(i) the Borrower may incur Indebtedness in an aggregate principal "
+            "amount not to exceed the Threshold Amount;\n"
+            "(ii) any Subsidiary Guarantor may incur Indebtedness under the "
+            "Credit Agreement and related Loan Documents;\n"
+            "(iii) the Borrower and its Subsidiaries may incur Indebtedness "
+            "consisting of intercompany loans between the Borrower and its Subsidiaries;\n"
+        )
+        nodes = parse_clauses(text)
+        roman_nodes = [
+            n for n in nodes
+            if n.level_type == "roman" and n.is_structural_candidate
+        ]
+        assert len(roman_nodes) >= 3, (
+            f"Expected >= 3 structural roman nodes, got {len(roman_nodes)}"
+        )
+        for node in roman_nodes:
+            assert node.depth == 1, (
+                f"Roman node {node.label} should be depth 1 in basket section, "
+                f"got depth {node.depth}"
+            )
+            assert node.parent_id == "", (
+                f"Roman node {node.label} should be root-level (no parent), "
+                f"got parent_id={node.parent_id}"
+            )
+
+    def test_normal_alpha_roman_section_no_override(self) -> None:
+        """When alpha (a) is followed by roman (i), roman stays at depth 2."""
+        text = (
+            "(a) the Borrower shall maintain a minimum consolidated net worth "
+            "of not less than the Minimum Amount:\n"
+            "(i) calculated as of the last day of each fiscal quarter ending "
+            "after the Closing Date and on or before the Maturity Date;\n"
+            "(ii) adjusted for any extraordinary items and non-recurring charges "
+            "as determined in accordance with GAAP applied consistently;\n"
+            "(iii) excluding any unrealized gains or losses resulting from changes "
+            "in the fair value of derivative instruments held by the Borrower;\n"
+        )
+        nodes = parse_clauses(text)
+        roman_nodes = [
+            n for n in nodes
+            if n.level_type == "roman" and n.is_structural_candidate
+        ]
+        for node in roman_nodes:
+            assert node.depth == 2, (
+                f"Roman node {node.label} should stay at depth 2 (alpha parent), "
+                f"got depth {node.depth}"
+            )
+
+    def test_mixed_anchored_alpha_and_roman_no_override(self) -> None:
+        """When both alpha and roman are anchored, no override is applied."""
+        text = (
+            "(a) the Borrower may incur Indebtedness in an aggregate principal "
+            "amount not to exceed the Threshold Amount;\n"
+            "(b) any Subsidiary Guarantor may incur Indebtedness under the "
+            "Credit Agreement and related Loan Documents;\n"
+            "(i) calculated as of the last day of each fiscal quarter ending "
+            "after the Closing Date and on or before the Maturity Date;\n"
+            "(ii) adjusted for any extraordinary items and non-recurring charges "
+            "as determined in accordance with GAAP applied consistently;\n"
+            "(iii) excluding any unrealized gains or losses resulting from changes "
+            "in the fair value of derivative instruments held by the Borrower;\n"
+        )
+        # _detect_section_depth_overrides should return empty because alpha is anchored too
+        from agent.enumerator import compute_line_starts
+        line_starts = compute_line_starts(text)
+        matches = scan_enumerators(text, line_starts, deduplicate_alpha_roman=False)
+        overrides = _detect_section_depth_overrides(matches, text)
+        assert overrides == {}, (
+            f"Mixed alpha+roman anchored section should have no overrides, "
+            f"got {overrides}"
+        )
+
+    def test_short_body_roman_no_override(self) -> None:
+        """When roman enumerators have short bodies (<= 50 chars), no override."""
+        text = (
+            "(i) first item;\n"
+            "(ii) second item;\n"
+            "(iii) third item;\n"
+        )
+        from agent.enumerator import compute_line_starts
+        line_starts = compute_line_starts(text)
+        matches = scan_enumerators(text, line_starts, deduplicate_alpha_roman=False)
+        overrides = _detect_section_depth_overrides(matches, text)
+        assert overrides == {}, (
+            f"Short-body roman should have no overrides, got {overrides}"
+        )
+
+    def test_only_two_roman_no_override(self) -> None:
+        """When there are only 2 sequential roman enumerators, no override (need >= 3)."""
+        text = (
+            "(i) the Borrower may incur Indebtedness in an aggregate principal "
+            "amount not to exceed the Threshold Amount;\n"
+            "(ii) any Subsidiary Guarantor may incur Indebtedness under the "
+            "Credit Agreement and related Loan Documents;\n"
+        )
+        from agent.enumerator import compute_line_starts
+        line_starts = compute_line_starts(text)
+        matches = scan_enumerators(text, line_starts, deduplicate_alpha_roman=False)
+        overrides = _detect_section_depth_overrides(matches, text)
+        assert overrides == {}, (
+            f"Only 2 sequential roman should have no overrides, got {overrides}"
+        )
+
+    def test_detector_returns_roman_depth_1(self) -> None:
+        """Direct unit test of _detect_section_depth_overrides for a basket section."""
+        text = (
+            "(i) the Borrower may incur Indebtedness in an aggregate principal "
+            "amount not to exceed the Threshold Amount;\n"
+            "(ii) any Subsidiary Guarantor may incur Indebtedness under the "
+            "Credit Agreement and related Loan Documents;\n"
+            "(iii) the Borrower and its Subsidiaries may incur Indebtedness "
+            "consisting of intercompany loans between the Borrower;\n"
+            "(iv) Indebtedness existing on the Closing Date and listed on "
+            "Schedule 7.03 and any Permitted Refinancing thereof;\n"
+        )
+        from agent.enumerator import compute_line_starts
+        line_starts = compute_line_starts(text)
+        matches = scan_enumerators(text, line_starts, deduplicate_alpha_roman=False)
+        overrides = _detect_section_depth_overrides(matches, text)
+        assert overrides == {"roman": 1}, (
+            f"Basket section should override roman to depth 1, got {overrides}"
+        )

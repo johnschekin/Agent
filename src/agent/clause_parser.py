@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from agent.enumerator import (
     CANONICAL_DEPTH,
     LEVEL_CAPS_ROMAN,
+    LEVEL_ROMAN,
     EnumeratorMatch,
     compute_indentation,
     compute_line_starts,
@@ -555,6 +556,87 @@ def _label_key(em: EnumeratorMatch) -> str:
     return inner
 
 
+def _detect_section_depth_overrides(
+    enumerators: list[EnumeratorMatch],
+    text: str,
+) -> dict[str, int]:
+    """Pre-scan enumerators to detect basket sections needing depth overrides.
+
+    Some credit agreement sections use roman numerals (i), (ii), (iii) as the
+    top-level (root) clause enumeration instead of the usual alpha (a), (b), (c).
+    These "basket sections" list conditions/carve-outs using roman numerals
+    directly.
+
+    Detection criteria:
+    1. Every anchored position has a roman match, AND no anchored position has
+       a non-ambiguous alpha-only match (i.e., pure alpha like (a), (b) that
+       cannot also be roman).
+    2. There are >= 3 sequential roman enumerators starting from (i).
+    3. Each has a body > 50 chars (substantive clauses, not inline lists).
+
+    Returns:
+        dict mapping level_type -> overridden depth. Empty dict if no overrides.
+    """
+    anchored = [em for em in enumerators if em.is_anchored]
+    if not anchored:
+        return {}
+
+    # Group anchored enumerators by position to handle ambiguous labels
+    # (e.g., (i) appears as both alpha ord=9 and roman ord=1).
+    anchored_by_pos: dict[int, set[str]] = {}
+    for em in anchored:
+        anchored_by_pos.setdefault(em.position, set()).add(em.level_type)
+
+    # Every anchored position must have a roman match. If any position
+    # lacks roman (e.g., pure alpha like (a), (b)), this is not a basket.
+    for pos, types in anchored_by_pos.items():
+        if LEVEL_ROMAN not in types:
+            return {}
+
+    # Filter to roman anchored, sorted by position (deduplicated by position)
+    seen_positions: set[int] = set()
+    roman_anchored: list[EnumeratorMatch] = []
+    for em in sorted(anchored, key=lambda e: e.position):
+        if em.level_type == LEVEL_ROMAN and em.position not in seen_positions:
+            roman_anchored.append(em)
+            seen_positions.add(em.position)
+
+    # Must start from ordinal 1 (i.e. "(i)")
+    if not roman_anchored or roman_anchored[0].ordinal != 1:
+        return {}
+
+    # Check sequential from (i) — need >= 3
+    sequential_count = 0
+    expected_ordinal = 1
+    for em in roman_anchored:
+        if em.ordinal == expected_ordinal:
+            sequential_count += 1
+            expected_ordinal += 1
+        elif em.ordinal > expected_ordinal:
+            # Gap — stop counting sequential run
+            break
+
+    if sequential_count < 3:
+        return {}
+
+    # Check body length for each sequential roman enumerator (> 50 chars)
+    # Body = text between this enumerator's match_end and the next enumerator's
+    # position (or end of text for the last one).
+    all_positions = sorted({em.position for em in enumerators})
+    for em in roman_anchored[:sequential_count]:
+        # Find next enumerator position after this one
+        next_pos = len(text)
+        for pos in all_positions:
+            if pos > em.position:
+                next_pos = pos
+                break
+        body_len = next_pos - em.match_end
+        if body_len <= 50:
+            return {}
+
+    return {LEVEL_ROMAN: 1}
+
+
 def _build_tree(
     enumerators: list[EnumeratorMatch],
     text: str,
@@ -563,6 +645,7 @@ def _build_tree(
     inline_xref_positions: set[int],
     *,
     enable_high_letter_parent_repair: bool = True,
+    depth_overrides: dict[str, int] | None = None,
 ) -> list[_MutableNode]:
     """Stack-walk algorithm to build the clause tree with inline disambiguation.
 
@@ -571,7 +654,9 @@ def _build_tree(
     - Level-reset when entering a new parent (Phase 1/6)
     - Enhanced xref detection with lookback+lookahead (Phase 2)
     - Indentation scoring per node (Phase 3)
+    - Basket section depth overrides (Phase 5)
     """
+    _depth_overrides = depth_overrides or {}
     nodes: list[_MutableNode] = []
     node_map: dict[str, _MutableNode] = {}
     # Stack entries: (depth, node_id)
@@ -741,7 +826,10 @@ def _build_tree(
                 )
                 chosen = overlapping_sorted[0]
 
-        depth = CANONICAL_DEPTH.get(chosen.level_type, 1)
+        depth = _depth_overrides.get(
+            chosen.level_type,
+            CANONICAL_DEPTH.get(chosen.level_type, 1),
+        )
         lk = _label_key(chosen)
         xref = _is_xref(text, chosen.position, chosen.match_end)
         forced_parent_id = ""
@@ -1392,6 +1480,9 @@ def parse_clauses(
     # Step 2: Detect inline enumerations
     inline_positions = _detect_inline_enums(raw_matches, text, line_starts)
 
+    # Step 2.5: Detect basket section depth overrides (roman at depth 1)
+    depth_overrides = _detect_section_depth_overrides(raw_matches, text)
+
     # Step 3: Build tree via stack-walk with inline disambiguation
     mutable_nodes = _build_tree(
         raw_matches,
@@ -1400,6 +1491,7 @@ def parse_clauses(
         line_starts,
         inline_positions,
         enable_high_letter_parent_repair=max_depth > 1,
+        depth_overrides=depth_overrides,
     )
     if not mutable_nodes:
         return []
