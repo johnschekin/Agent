@@ -66,6 +66,7 @@ LEVEL_ALPHA = "alpha"
 LEVEL_ROMAN = "roman"
 LEVEL_CAPS = "caps"
 LEVEL_NUMERIC = "numeric"
+LEVEL_ORDINAL_WORD = "ordinal_word"
 LEVEL_ROOT = "root"
 
 # Canonical depth ordering
@@ -74,6 +75,7 @@ CANONICAL_DEPTH: dict[str, int] = {
     LEVEL_ROMAN: 2,
     LEVEL_CAPS: 3,
     LEVEL_NUMERIC: 4,
+    LEVEL_ORDINAL_WORD: 4,  # Same depth as numeric — sentence-level enumeration
 }
 
 
@@ -107,6 +109,17 @@ _ALPHA_PERIOD_RE = re.compile(r"(?m)^(\s*([a-z]{1,2}))\.\s+")
 _ROMAN_PERIOD_RE = re.compile(r"(?mi)^(\s*([ivxlc]+))\.\s+")
 _CAPS_PERIOD_RE = re.compile(r"(?m)^(\s*([A-Z]{1,2}))\.\s+")
 _NUMERIC_PERIOD_RE = re.compile(r"(?m)^(\s*(\d{1,2}))\.\s+")
+
+# Fix 8: Ordinal word forms ("First,", "Second,", "Third,", etc.)
+# Only anchored at line start to avoid false positives in running text.
+_ORDINAL_WORD_MAP: dict[str, int] = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+}
+_ORDINAL_WORD_RE = re.compile(
+    r"(?mi)^(\s*)(First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth)"
+    r"(?:\s*[,:])\s+",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +166,8 @@ def ordinal_for(level_type: str, label: str) -> int:
         return _caps_ordinal(label)
     elif level_type == LEVEL_NUMERIC:
         return _numeric_ordinal(label)
+    elif level_type == LEVEL_ORDINAL_WORD:
+        return _ORDINAL_WORD_MAP.get(label.lower(), -1)
     return -1
 
 
@@ -174,6 +189,9 @@ def next_ordinal_label(level_type: str, current_ordinal: int) -> str | None:
         return None
     elif level_type == LEVEL_NUMERIC:
         return str(next_ord)
+    elif level_type == LEVEL_ORDINAL_WORD:
+        _REVERSE_MAP = {v: k.capitalize() for k, v in _ORDINAL_WORD_MAP.items()}
+        return _REVERSE_MAP.get(next_ord)
     return None
 
 
@@ -219,7 +237,19 @@ _HARD_BOUNDARY_RE = re.compile(
     r"[;:]\s*\n"       # semicolon/colon + newline
     r"|[;:]\s+"         # semicolon/colon + whitespace
     r"|\.\s*\n"        # period + newline (sentence end)
+    r"|\.\s+"          # Fix 7: period + whitespace (run-on paragraph boundary)
     r")"
+)
+_SECTION_HEADING_BOUNDARY_RE = re.compile(
+    # Heading-tail anchor fallback for styles like:
+    # "Section 9.06 Counterparts; Integration; Effectiveness . (a) ..."
+    # Keep this scoped to heading text immediately before the enumerator.
+    r"(?:Section\s+\d+(?:\.\d+)*\.?\s+[^()\n]{0,220})\s*\.\s*$",
+    re.IGNORECASE,
+)
+_NUMERIC_HEADING_BOUNDARY_RE = re.compile(
+    r"(?:^|[\n])\s*\d+(?:\.\d+)*\.?\s+[^()\n]{0,220}\s*\.\s*$",
+    re.IGNORECASE,
 )
 
 
@@ -243,10 +273,19 @@ def check_anchor(
     if is_at_line_start(position, line_starts, text):
         return True
 
-    # Check hard boundary within lookback
+    # Check hard boundary within short lookback
     search_start = max(0, position - lookback)
     preceding = text[search_start:position]
-    return bool(_HARD_BOUNDARY_RE.search(preceding))
+    if _HARD_BOUNDARY_RE.search(preceding):
+        return True
+
+    # Heading-tail fallback: "Section 10.08 Right of Setoff . (a) ..."
+    # and "1.01 Defined Terms . (a) ...".
+    wide_preceding = text[max(0, position - 180):position]
+    return bool(
+        _SECTION_HEADING_BOUNDARY_RE.search(wide_preceding)
+        or _NUMERIC_HEADING_BOUNDARY_RE.search(wide_preceding)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +319,9 @@ def scan_enumerators(
     for m in _ALPHA_PAREN_RE.finditer(text):
         label = m.group(1).lower()
         ordinal = _alpha_ordinal(label)
+        # Reject plural markers: "item(s)", "Borrower(s)", "day(s)" etc.
+        if label == "s" and m.start() > 0 and text[m.start() - 1].isalpha():
+            continue
         if ordinal > 0:
             matches.append(EnumeratorMatch(
                 raw_label=m.group(0),
@@ -389,6 +431,21 @@ def scan_enumerators(
                 position=label_pos,
                 match_end=m.end(),
                 is_anchored=True,
+            ))
+
+    # Fix 8: Ordinal word forms ("First,", "Second,", etc.)
+    for m in _ORDINAL_WORD_RE.finditer(text):
+        word = m.group(2)
+        ordinal = _ORDINAL_WORD_MAP.get(word.lower(), -1)
+        if ordinal > 0:
+            label_pos = m.start(2)
+            matches.append(EnumeratorMatch(
+                raw_label=f"{word},",
+                ordinal=ordinal,
+                level_type=LEVEL_ORDINAL_WORD,
+                position=label_pos,
+                match_end=m.end(),
+                is_anchored=True,  # Regex requires line-start
             ))
 
     if deduplicate_alpha_roman:

@@ -8,7 +8,7 @@ from agent.enumerator import (
     LEVEL_NUMERIC,
     LEVEL_ROMAN,
     LEVEL_ROOT,
-    EnumeratorMatch,
+    check_anchor,
     compute_indentation,
     compute_line_starts,
     disambiguate_i,
@@ -19,7 +19,6 @@ from agent.enumerator import (
     roman_to_int,
     scan_enumerators,
 )
-
 
 # ── roman_to_int / int_to_roman ──────────────────────────────────────
 
@@ -183,6 +182,29 @@ class TestIsAtLineStart:
         assert is_at_line_start(7, starts, text) is False
 
 
+class TestCheckAnchor:
+    def test_section_heading_dot_anchor(self) -> None:
+        text = "Section 14.15 Confidential Information . (a) Terms apply."
+        starts = compute_line_starts(text)
+        pos = text.index("(a)")
+        assert check_anchor(pos, text, starts) is True
+
+    def test_numeric_heading_dot_anchor(self) -> None:
+        text = "1.01 Defined Terms . (a) means ... (b) means ..."
+        starts = compute_line_starts(text)
+        pos = text.index("(a)")
+        assert check_anchor(pos, text, starts) is True
+
+    def test_heading_with_semicolons_dot_anchor(self) -> None:
+        text = (
+            "Section 9.06 Counterparts; Integration; Effectiveness; Electronic Execution . "
+            "(a) This Agreement may be executed in counterparts."
+        )
+        starts = compute_line_starts(text)
+        pos = text.index("(a)")
+        assert check_anchor(pos, text, starts) is True
+
+
 # ── compute_indentation ─────────────────────────────────────────────
 
 
@@ -231,3 +253,45 @@ class TestCanonicalDepth:
         assert LEVEL_CAPS == "caps"
         assert LEVEL_NUMERIC == "numeric"
         assert LEVEL_ROOT == "root"
+
+
+# ── Plural (s) rejection ────────────────────────────────────────────
+
+
+class TestPluralSRejection:
+    """Guard against false-positive alpha matches on plural markers like item(s)."""
+
+    def test_plural_s_after_word_rejected(self) -> None:
+        """'(s)' immediately after a word character must NOT produce an alpha match."""
+        text = "item(s) or items"
+        matches = scan_enumerators(text)
+        alpha_s = [m for m in matches if m.level_type == LEVEL_ALPHA and m.raw_label.strip("() ") == "s"]
+        assert alpha_s == [], f"Expected no alpha match for plural '(s)', got {alpha_s}"
+
+    def test_clause_s_at_line_start_kept(self) -> None:
+        """'(s)' at line start (real clause label) must still produce an alpha match."""
+        text = ";\n(s) some text"
+        matches = scan_enumerators(text)
+        alpha_s = [m for m in matches if m.level_type == LEVEL_ALPHA and m.raw_label.strip("() ") == "s"]
+        assert len(alpha_s) == 1, f"Expected alpha match for clause label '(s)', got {alpha_s}"
+
+    def test_other_alpha_labels_unaffected(self) -> None:
+        """Guard only applies to '(s)' — other alpha labels like '(a)' are not affected."""
+        text = "item(a) something"
+        matches = scan_enumerators(text)
+        alpha_a = [m for m in matches if m.level_type == LEVEL_ALPHA and m.raw_label.strip("() ") == "a"]
+        assert len(alpha_a) >= 1, f"Expected alpha match for '(a)', got {alpha_a}"
+
+    def test_plural_s_various_words(self) -> None:
+        """Common plural patterns: Borrower(s), day(s), Lender(s)."""
+        text = "the Borrower(s) and Lender(s) agree that day(s) shall mean"
+        matches = scan_enumerators(text)
+        alpha_s = [m for m in matches if m.level_type == LEVEL_ALPHA and m.raw_label.strip("() ") == "s"]
+        assert alpha_s == [], f"Expected no alpha matches for plural markers, got {alpha_s}"
+
+    def test_s_after_space_kept(self) -> None:
+        """'(s)' after a non-alpha char (e.g. space) should still match as alpha."""
+        text = "some text (s) continues"
+        matches = scan_enumerators(text)
+        alpha_s = [m for m in matches if m.level_type == LEVEL_ALPHA and m.raw_label.strip("() ") == "s"]
+        assert len(alpha_s) == 1, f"Expected alpha match for standalone '(s)', got {alpha_s}"
