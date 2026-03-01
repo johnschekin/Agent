@@ -47,6 +47,7 @@ _HEADER_MAX_LEN = 80
 _SINGLETON_PENALTY = 0.85
 _UNANCHORED_RUN_PENALTY = 0.60
 _ROOT_HIGH_LETTER_PENALTY = 0.60
+_INLINE_HIGH_LETTER_CONTINUATION_PENALTY = 0.35
 
 # Upward structural propagation: promote non-structural parents when
 # enough structural children provide evidence of genuine sub-structure.
@@ -83,6 +84,31 @@ _XREF_LOOKAHEAD_RE = re.compile(
     r"|above|below"
     r"|here(?:of|in|under|to)|there(?:of|in|under|to)"
     r")",
+    re.IGNORECASE,
+)
+_XREF_RANGE_ENDPOINT_RE = re.compile(
+    r"(?:clauses?|paragraphs?)\s+\([a-z0-9ivxlcdm]{1,6}\)\s*"
+    r"(?:through|to|-)\s*\($",
+    re.IGNORECASE,
+)
+
+# Fix 1 (ghost clause suppression): direct lookback for "Section X.XX(" pattern
+# immediately preceding an enumerator. Catches cases _XREF_CONTEXT_RE misses
+# due to whitespace/formatting variations.
+_XREF_SECTION_IMMEDIATE_RE = re.compile(
+    r"(?:Section|Sections|SECTION|SECTIONS|§|Sec\.)\s+"
+    r"\d+(?:\.\d+)*\s*$",
+    re.IGNORECASE,
+)
+
+# P3c: detect cross-reference list continuations like "Section 2.14(a), (b) and (c)"
+# where the Section anchor is up to 300 chars back and intermediate labels are
+# separated by commas, "and", or "or".
+_XREF_LIST_CONTINUATION_RE = re.compile(
+    r"(?:Section|Sections|SECTION|§|Sec\.)\s+\d+(?:\.\d+)*"
+    r"\s*\([a-zA-Z0-9ivxlc]+\)"
+    r"(?:\s*(?:,|and|or)\s*\([a-zA-Z0-9ivxlc]+\))*"
+    r"\s*(?:,|and|or)\s*$",
     re.IGNORECASE,
 )
 
@@ -157,6 +183,7 @@ class _MutableNode:
     children_ids: list[str]
     ordinal: int
     is_xref: bool
+    is_inline_high_letter_continuation: bool
     is_anchored: bool
     indentation_score: float
     match_end_local: int  # end of match in local (non-offset) coords
@@ -176,11 +203,33 @@ def _is_xref(text: str, pos: int, match_end: int) -> bool:
     window = text[lookback_start:pos + 1]
     if _XREF_CONTEXT_RE.search(window):
         return True
+    # Range preambles like "clauses (a) through (j)" should classify the
+    # endpoint token as xref-like context, not a structural root start.
+    if _XREF_RANGE_ENDPOINT_RE.search(window):
+        return True
+
+    # Fix 1: Direct "Section X.XX(" lookback within 30 chars.
+    # Catches inline xrefs like "Section 6.01(a)" that _XREF_CONTEXT_RE
+    # misses due to whitespace or formatting variations.
+    narrow_start = max(0, pos - 30)
+    narrow_window = text[narrow_start:pos]
+    if _XREF_SECTION_IMMEDIATE_RE.search(narrow_window):
+        return True
+
+    # P3c: cross-reference list continuation — "Section 2.14(a), (b) and (c)"
+    # Uses wider lookback (300 chars) to find the Section anchor with
+    # intervening parenthesized labels separated by commas/and/or.
+    wide_start = max(0, pos - 300)
+    wide_window = text[wide_start:pos]
+    if _XREF_LIST_CONTINUATION_RE.search(wide_window):
+        return True
 
     # Lookahead: check for "of this Section", "above", "hereof" etc.
     if match_end < len(text):
         lookahead_window = text[match_end - 1:min(match_end + 80, len(text))]
-        if _XREF_LOOKAHEAD_RE.search(lookahead_window):
+        # Require immediate lookahead context. Using search() can create
+        # false positives when unrelated "... ) below" appears later.
+        if _XREF_LOOKAHEAD_RE.match(lookahead_window.lstrip()):
             return True
 
     return False
@@ -229,11 +278,32 @@ def _detect_inline_enums(
                 gap_text = text[gap_start:gap_end].strip().lower()
 
                 # Accept: ", " / " and " / " or " / " through " / ", and " / ", or "
-                if gap_text not in (
+                if gap_text in (
                     ",", "and", "or", "and/or", "through", ", and", ", or",
                 ):
-                    is_inline = False
-                    break
+                    continue
+
+                # High-letter inline continuations are frequently formatted as:
+                # "(x) ... and (y) ..." (or "..., or (z) ..."), where gap text
+                # includes substantial prose. Keep this narrow to high-letter alpha.
+                left = same_type_sorted[j]
+                right = same_type_sorted[j + 1]
+                if (
+                    left.level_type == "alpha"
+                    and right.level_type == "alpha"
+                    and left.ordinal >= 24
+                    and right.ordinal >= 24
+                    and len(gap_text) <= 220
+                    and re.search(
+                        r"(?:and|or|and/or|provided\s+that|subject\s+to)\s*$",
+                        gap_text,
+                        flags=re.IGNORECASE,
+                    )
+                ):
+                    continue
+
+                is_inline = False
+                break
 
             if is_inline:
                 for em in same_type_sorted:
@@ -295,6 +365,15 @@ def _classify_ambiguous_with_lookahead(
     - If only the roman successor appears in-window, classify as roman.
     - If both (or neither) appear, fall back to backward-only cascade.
     """
+    # Fix 2: If backward cascade Rule 1 matches (sequential predecessor like
+    # h→i), trust it unconditionally. Lookahead seeing (ii) ahead is misleading
+    # when (ii) is a roman sub-clause within the (i) clause itself.
+    last_at_depth = last_sibling_at_level.get(depth)
+    if last_at_depth is not None and len(last_at_depth) == 1 and last_at_depth.isalpha():
+        expected_next = chr(ord(last_at_depth) + 1)
+        if label_inner == expected_next:
+            return "alpha"
+
     alpha_ord = ordinal_for("alpha", label_inner)
     roman_ord = ordinal_for("roman", label_inner)
     if alpha_ord <= 0 or roman_ord <= 0:
@@ -413,6 +492,14 @@ def _is_ghost_clause(body_text: str) -> bool:
     return len(alpha_content) < 2
 
 
+def _normalized_label_token(raw_label: str) -> str:
+    """Normalize raw labels like '( A )' and 'a.' to a compact token."""
+    token = re.sub(r"\s+", "", str(raw_label or "").lower())
+    if token.startswith("(") and token.endswith(")"):
+        token = token[1:-1]
+    return token.rstrip(".")
+
+
 # ---------------------------------------------------------------------------
 # Tree construction (Phase 0 + Phase 1)
 # ---------------------------------------------------------------------------
@@ -442,6 +529,8 @@ def _build_tree(
     global_offset: int,
     line_starts: list[int],
     inline_xref_positions: set[int],
+    *,
+    enable_high_letter_parent_repair: bool = True,
 ) -> list[_MutableNode]:
     """Stack-walk algorithm to build the clause tree with inline disambiguation.
 
@@ -522,6 +611,7 @@ def _build_tree(
         lk = _label_key(chosen)
         xref = _is_xref(text, chosen.position, chosen.match_end)
         forced_parent_id = ""
+        is_inline_high_letter_continuation = False
 
         # Phase 6: mark inline enumerations as xref
         if chosen.position in inline_xref_positions:
@@ -564,6 +654,11 @@ def _build_tree(
                 primary_root_anchored=bool(primary_root_alpha and primary_root_alpha.is_anchored),
                 allow_punctuation=sparse_root_alpha_context,
             )
+            if looks_inline:
+                is_inline_high_letter_continuation = True
+                # Treat these as cross-reference-like by default. Confidence
+                # scoring applies an additional continuation penalty.
+                xref = True
             next_pos = len(text)
             for future in enumerators:
                 if future.position > chosen.position:
@@ -572,14 +667,19 @@ def _build_tree(
             body_len = max(0, next_pos - chosen.match_end)
             anchored_long_body = chosen.is_anchored and body_len > 500
 
-            if active_root_alpha is not None and stack and stack[-1][0] >= 2:
-                forced_parent_id = active_root_alpha.id
-            elif (
-                primary_root_alpha is not None
-                and looks_inline
-                and not anchored_long_body
-            ):
-                forced_parent_id = active_root_alpha.id if active_root_alpha is not None else primary_root_alpha.id
+            if enable_high_letter_parent_repair:
+                if active_root_alpha is not None and stack and stack[-1][0] >= 2:
+                    forced_parent_id = active_root_alpha.id
+                elif (
+                    primary_root_alpha is not None
+                    and looks_inline
+                    and not anchored_long_body
+                ):
+                    forced_parent_id = (
+                        active_root_alpha.id
+                        if active_root_alpha is not None
+                        else primary_root_alpha.id
+                    )
 
         # Pop stack until we find a node with depth < current depth
         while stack and stack[-1][0] >= depth:
@@ -612,6 +712,7 @@ def _build_tree(
             children_ids=[],
             ordinal=chosen.ordinal,
             is_xref=xref,
+            is_inline_high_letter_continuation=is_inline_high_letter_continuation,
             is_anchored=chosen.is_anchored,
             indentation_score=indent_score,
             match_end_local=chosen.match_end,
@@ -684,6 +785,8 @@ def _compute_confidence(
     nodes: list[_MutableNode],
     text: str,
     global_offset: int,
+    *,
+    max_depth: int = 4,
 ) -> list[tuple[_MutableNode, bool, bool, bool, bool, float, str]]:
     """Compute per-node confidence flags with 5-signal scoring.
 
@@ -733,6 +836,35 @@ def _compute_confidence(
     duplicate_ids = {
         n.id for n in nodes if re.search(r"_dup\d+$", n.id)
     }
+    preferred_depth1_duplicate_ids: set[str] = set()
+    if max_depth == 1 and duplicate_ids:
+        # In depth-1 mode, inline/xref mentions can claim an ID early,
+        # and a later anchored true clause gets `_dupN`. Preserve the
+        # best depth-1 alpha candidate for each duplicate family.
+        by_base: dict[str, list[_MutableNode]] = {}
+        for n in nodes:
+            base_id = re.sub(r"_dup\d+$", "", n.id)
+            by_base.setdefault(base_id, []).append(n)
+
+        for group in by_base.values():
+            if len(group) < 2:
+                continue
+            alpha_d1 = [
+                n for n in group
+                if n.depth == 1 and n.level_type == "alpha"
+            ]
+            if not alpha_d1:
+                continue
+            preferred = max(
+                alpha_d1,
+                key=lambda n: (
+                    1 if n.is_anchored else 0,
+                    1 if not n.is_xref else 0,
+                    n.span_start,
+                ),
+            )
+            if preferred.is_anchored and not preferred.is_xref:
+                preferred_depth1_duplicate_ids.add(preferred.id)
     # Detect root high-letter branches that are followed by low root-alpha
     # ordinals shortly afterward (a common inline-reference artifact).
     root_high_letter_with_low_reset_ids: set[str] = set()
@@ -777,6 +909,9 @@ def _compute_confidence(
         if is_dense_low_anchor_section and run_length_ok and not anchor_ok:
             confidence *= _UNANCHORED_RUN_PENALTY
 
+        if n.is_inline_high_letter_continuation:
+            confidence *= _INLINE_HIGH_LETTER_CONTINUATION_PENALTY
+
         # Unanchored root high-letter labels (x/y/z) are frequently inline
         # continuations lifted to root by formatting artifacts.
         if (
@@ -788,6 +923,33 @@ def _compute_confidence(
             confidence *= _ROOT_HIGH_LETTER_PENALTY
         if n.id in root_high_letter_with_low_reset_ids:
             confidence *= 0.55
+
+        # Depth-1 strictness: unanchored xref-like alpha nodes are usually
+        # inline references (e.g., "Section 2.14(a)") and should require
+        # unusually strong body/header evidence to stay structural.
+        if (
+            max_depth == 1
+            and n.depth == 1
+            and n.level_type == "alpha"
+            and n.is_xref
+            and not anchor_ok
+        ):
+            body_end_local = n.span_end - global_offset
+            body_len = max(0, body_end_local - n.match_end_local)
+            heading_like = bool(
+                re.search(r"[A-Za-z]{4,}\s+[A-Za-z]{4,}", n.header_text or ""),
+            )
+            if not (body_len >= 220 and heading_like):
+                confidence = min(confidence, 0.45)
+
+        # P3c: ultra-short clause body demotion — unanchored bodies < 15 chars
+        # are almost certainly xref list items, not structural clauses.
+        # Anchored short bodies (e.g. "(a) Reserved.") are legitimate and
+        # handled by the ghost clause filter if truly empty.
+        body_end_local_p3c = n.span_end - global_offset
+        body_len_p3c = max(0, body_end_local_p3c - n.match_end_local)
+        if body_len_p3c < 15 and not anchor_ok and confidence > 0.45:
+            confidence = 0.45
 
         # Threshold-based demotion
         is_structural = confidence >= 0.5
@@ -804,7 +966,7 @@ def _compute_confidence(
                     is_structural = False
                     demotion_reason = "ghost_body"
 
-        if n.id in duplicate_ids:
+        if n.id in duplicate_ids and n.id not in preferred_depth1_duplicate_ids:
             is_structural = False
             demotion_reason = "duplicate_id_collision"
             confidence = 0.0
@@ -828,6 +990,59 @@ def _compute_confidence(
             is_structural, round(confidence, 4), demotion_reason,
         ))
 
+    # Depth-1 first-structural authority:
+    # If an anchored non-xref "(a)" appears early, demote earlier unanchored
+    # alpha roots that are likely preamble/xref noise.
+    if max_depth == 1 and results:
+        candidate_idxs: list[int] = []
+        alpha_depth1_starts: list[int] = []
+        for idx, (node, anchor_ok, _r, _g, is_struct, conf, _reason) in enumerate(results):
+            if node.depth != 1 or node.level_type != "alpha":
+                continue
+            alpha_depth1_starts.append(node.span_start)
+            if (
+                _normalized_label_token(node.label) == "a"
+                and anchor_ok
+                and not node.is_xref
+                and (is_struct or conf >= 0.45)
+            ):
+                candidate_idxs.append(idx)
+
+        if candidate_idxs and alpha_depth1_starts:
+            first_a_idx = min(candidate_idxs, key=lambda i: results[i][0].span_start)
+            first_a_start = results[first_a_idx][0].span_start
+            earliest_alpha_start = min(alpha_depth1_starts)
+            if first_a_start - earliest_alpha_start <= 1200:
+                for idx, (
+                    node,
+                    anchor_ok,
+                    run_length_ok,
+                    gap_ok,
+                    is_structural,
+                    confidence,
+                    reason,
+                ) in enumerate(results):
+                    if idx == first_a_idx:
+                        continue
+                    if node.depth != 1 or node.level_type != "alpha":
+                        continue
+                    if node.span_start >= first_a_start:
+                        continue
+                    if anchor_ok:
+                        continue
+                    if not is_structural:
+                        continue
+                    demotion = "pre_anchor_noise" if not reason else f"{reason}; pre_anchor_noise"
+                    results[idx] = (
+                        node,
+                        anchor_ok,
+                        run_length_ok,
+                        gap_ok,
+                        False,
+                        min(confidence, 0.49),
+                        demotion,
+                    )
+
     # ── P0: Duplicate-lineage demotion ─────────────────────────────
     # Any node whose ID contains _dup is an artifact of duplicate ID
     # collision.  Demote the entire lineage (root + descendants).
@@ -838,7 +1053,10 @@ def _compute_confidence(
     for idx, (node, a_ok, rl_ok, g_ok, _s, _c, _r) in enumerate(
         results,
     ):
-        if node.id in duplicate_lineage_ids:
+        if (
+            node.id in duplicate_lineage_ids
+            and node.id not in preferred_depth1_duplicate_ids
+        ):
             results[idx] = (
                 node, a_ok, rl_ok, g_ok,
                 False, 0.0,
@@ -945,7 +1163,12 @@ def _compute_confidence(
 # Public API
 # ---------------------------------------------------------------------------
 
-def parse_clauses(text: str, *, global_offset: int = 0) -> list[ClauseNode]:
+def parse_clauses(
+    text: str,
+    *,
+    global_offset: int = 0,
+    max_depth: int = 4,
+) -> list[ClauseNode]:
     """Parse enumerated clauses in text into a flat list of ClauseNode.
 
     Algorithm:
@@ -961,12 +1184,18 @@ def parse_clauses(text: str, *, global_offset: int = 0) -> list[ClauseNode]:
     Args:
         text: Section text to parse.
         global_offset: Offset to add to all positions (for global coordinates).
+        max_depth: Maximum nesting depth to emit (1-4). Defaults to 4.
 
     Returns:
         Flat list of ClauseNode (tree structure via parent_id/children_ids).
     """
     if not text:
         return []
+
+    if max_depth < 1:
+        return []
+    if max_depth > 4:
+        max_depth = 4
 
     # Pre-compute line starts for anchor checking and indentation
     line_starts = compute_line_starts(text)
@@ -978,12 +1207,27 @@ def parse_clauses(text: str, *, global_offset: int = 0) -> list[ClauseNode]:
     if not raw_matches:
         return []
 
+    # Depth-1 mode: keep alpha+roman for local disambiguation of ambiguous
+    # labels (e.g., i/ii), but bypass high-letter parent-repair logic that
+    # exists to support deeper stacks.
+    if max_depth == 1:
+        raw_matches = [
+            m for m in raw_matches if m.level_type in {"alpha", "roman"}
+        ]
+        if not raw_matches:
+            return []
+
     # Step 2: Detect inline enumerations
     inline_positions = _detect_inline_enums(raw_matches, text, line_starts)
 
     # Step 3: Build tree via stack-walk with inline disambiguation
     mutable_nodes = _build_tree(
-        raw_matches, text, global_offset, line_starts, inline_positions,
+        raw_matches,
+        text,
+        global_offset,
+        line_starts,
+        inline_positions,
+        enable_high_letter_parent_repair=max_depth > 1,
     )
     if not mutable_nodes:
         return []
@@ -991,8 +1235,27 @@ def parse_clauses(text: str, *, global_offset: int = 0) -> list[ClauseNode]:
     # Step 4: Compute span boundaries
     _compute_spans(mutable_nodes, len(text), global_offset)
 
+    # Optional depth cap: build full tree first (for robust disambiguation),
+    # then prune deeper nodes from emitted output.
+    if max_depth < 4:
+        mutable_nodes = [node for node in mutable_nodes if node.depth <= max_depth]
+        if not mutable_nodes:
+            return []
+        kept_ids = {node.id for node in mutable_nodes}
+        for node in mutable_nodes:
+            if node.parent_id and node.parent_id not in kept_ids:
+                node.parent_id = ""
+            node.children_ids = [
+                child_id for child_id in node.children_ids if child_id in kept_ids
+            ]
+
     # Step 5: Confidence scoring with ghost clause filtering
-    scored = _compute_confidence(mutable_nodes, text, global_offset)
+    scored = _compute_confidence(
+        mutable_nodes,
+        text,
+        global_offset,
+        max_depth=max_depth,
+    )
 
     # Convert to frozen ClauseNode
     result: list[ClauseNode] = []

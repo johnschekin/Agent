@@ -89,6 +89,82 @@ class TestParseClauses:
         for n in nodes:
             assert 0.0 <= n.parse_confidence <= 1.0
 
+    def test_max_depth_1_keeps_only_alpha(self) -> None:
+        text = (
+            "(a) Parent clause:\n"
+            "(i) first child;\n"
+            "(ii) second child;\n"
+            "(b) Next parent.\n"
+        )
+        nodes = parse_clauses(text, max_depth=1)
+        labels = {n.label.strip() for n in nodes}
+        assert labels == {"(a)", "(b)"}
+        assert all(n.level_type == "alpha" for n in nodes)
+        assert all(n.depth == 1 for n in nodes)
+
+    def test_max_depth_1_keeps_alpha_i_after_h(self) -> None:
+        text = (
+            "(a) First.\n(b) Second.\n(c) Third.\n(d) Fourth.\n"
+            "(e) Fifth.\n(f) Sixth.\n(g) Seventh.\n(h) Eighth.\n"
+            "(i) Ninth.\n(j) Tenth.\n"
+        )
+        nodes = parse_clauses(text, max_depth=1)
+        node_i = next(
+            (n for n in nodes if n.label.strip().strip("()").strip() == "i"),
+            None,
+        )
+        assert node_i is not None
+        assert node_i.level_type == "alpha"
+        assert node_i.depth == 1
+
+    def test_max_depth_1_does_not_attach_high_letter_children(self) -> None:
+        text = (
+            "(a) Main clause text; provided that (x) condition one applies and "
+            "(y) condition two applies.\n"
+            "(b) Next clause.\n"
+        )
+        nodes = parse_clauses(text, max_depth=1)
+        assert nodes
+        assert all(n.parent_id == "" for n in nodes)
+        assert all("." not in n.id for n in nodes)
+
+    def test_heading_inline_a_remains_structural(self) -> None:
+        text = (
+            "Section 14.15 Confidential Information . "
+            "(a) The Borrower shall maintain confidentiality. "
+            "(b) The Agent may disclose as required by law.\n"
+        )
+        nodes = parse_clauses(text, max_depth=1)
+        node_a = next((n for n in nodes if n.label.strip() == "(a)"), None)
+        assert node_a is not None
+        assert node_a.is_structural_candidate
+
+    def test_depth1_prefers_anchored_a_over_unanchored_preamble_token(self) -> None:
+        text = (
+            "Section 6.2 Conditions to Credit Extensions, including the case of clause (c) only.\n"
+            "(a) First condition.\n"
+            "(b) Second condition.\n"
+        )
+        nodes = parse_clauses(text, max_depth=1)
+        structural = [n for n in nodes if n.depth == 1 and n.is_structural_candidate]
+        structural.sort(key=lambda n: n.span_start)
+        assert structural
+        assert structural[0].label.strip().lower() == "(a)"
+
+    def test_depth1_demotes_unanchored_xref_like_alpha(self) -> None:
+        text = (
+            "Section 4.02 Funding Date. The representations in Section 3.01(e) apply.\n"
+            "(a) First true clause.\n"
+            "(b) Second true clause.\n"
+        )
+        nodes = parse_clauses(text, max_depth=1)
+        e_nodes = [
+            n for n in nodes
+            if n.label.strip().lower() == "(e)"
+        ]
+        assert e_nodes
+        assert all(not n.is_structural_candidate for n in e_nodes)
+
 
 class TestResolvePath:
     def test_resolve_simple(self) -> None:
@@ -400,6 +476,39 @@ class TestXrefDetection:
         assert nodes
         assert nodes[0].xref_suspected
 
+    def test_range_endpoint_clause_is_xref_context(self) -> None:
+        """'clauses (a) through (j)' endpoint should not become structural root."""
+        text = (
+            "Any event referred to in clauses (a) through (j) of this Section "
+            "shall constitute an Event of Default: "
+            "(a) Non-Payment. The Borrower fails to pay when due."
+        )
+        nodes = parse_clauses(text, max_depth=1)
+        assert nodes
+        node_j = next((n for n in nodes if n.label.lower() == "(j)"), None)
+        assert node_j is not None
+        assert node_j.xref_suspected
+        node_struct_a = next(
+            (
+                n for n in nodes
+                if n.label.lower() == "(a)" and n.is_structural_candidate and n.anchor_ok
+            ),
+            None,
+        )
+        assert node_struct_a is not None
+
+    def test_lookahead_above_below_requires_immediate_context(self) -> None:
+        """Late '(...) below' text should not xref-flag a structural root label."""
+        text = (
+            "(b) Reimbursement. The Borrower shall reimburse all amounts owed, "
+            "including the obligations in paragraph (b)(ii) below."
+        )
+        nodes = parse_clauses(text, max_depth=1)
+        assert nodes
+        node_b = next((n for n in nodes if n.label.lower() == "(b)"), None)
+        assert node_b is not None
+        assert not node_b.xref_suspected
+
 
 # ===========================================================================
 # Phase 3: 5-signal confidence scoring
@@ -642,6 +751,106 @@ class TestInlineEnumDetection:
         for n in nodes:
             assert n.xref_suspected, f"Node {n.id} should be xref_suspected"
 
+    def test_inline_high_letter_chain_demoted_even_if_wrapped(self) -> None:
+        text = (
+            "Section 10.08 Right of Setoff. If an Event of Default has occurred, "
+            "provided that (x) all amounts set off shall be paid to the agent and\n"
+            "(y) the Defaulting Lender shall provide promptly a statement.\n"
+        )
+        nodes = parse_clauses(text, max_depth=1)
+        node_y = next((n for n in nodes if n.label.strip() == "(y)"), None)
+        assert node_y is not None
+        assert node_y.xref_suspected
+        assert not node_y.is_structural_candidate
+
+
+# ===========================================================================
+# P3c: Cross-reference list continuation + ultra-short body demotion
+# ===========================================================================
+
+
+class TestXrefListContinuation:
+    """P3c: 'Section 2.14(a), (b) and (c)' — (b)/(c) should be xref."""
+
+    def test_section_xref_list_continuation(self) -> None:
+        """Cross-reference list like 'Section 2.14(a), (b) and (c)' —
+        (b) and (c) should be xref, but a later structural (d) should not."""
+        text = (
+            "Section 2.14(a), (b) and (c) of this Agreement. "
+            "(d) The Borrower shall comply with all terms.\n"
+            "(e) The Agent shall notify all parties.\n"
+        )
+        nodes = parse_clauses(text)
+        by_label = {}
+        for n in nodes:
+            lbl = n.label.strip().strip("()").strip()
+            by_label.setdefault(lbl, []).append(n)
+
+        # (a), (b), (c) should all be xref-suspected
+        for lbl in ("a", "b", "c"):
+            assert lbl in by_label, f"Expected node for ({lbl})"
+            assert any(
+                n.xref_suspected for n in by_label[lbl]
+            ), f"({lbl}) should be xref_suspected"
+
+        # (d) should be structural (anchored, not xref)
+        assert "d" in by_label, "Expected node for (d)"
+        d_nodes = by_label["d"]
+        structural_d = [n for n in d_nodes if n.is_structural_candidate]
+        assert structural_d, "(d) should have at least one structural candidate"
+
+    def test_section_xref_list_with_or(self) -> None:
+        """'Section 5.03(a) or (b)' — both should be xref."""
+        text = (
+            "pursuant to Section 5.03(a) or (b) of this Agreement, "
+            "the Borrower shall comply."
+        )
+        nodes = parse_clauses(text)
+        for n in nodes:
+            assert n.xref_suspected, f"Node {n.id} should be xref_suspected"
+
+    def test_wide_lookback_catches_distant_anchor(self) -> None:
+        """Section anchor up to 300 chars back should still catch (c)."""
+        # Build text where Section anchor is ~250 chars before (c)
+        filler = "the provisions of this agreement notwithstanding any term " * 3
+        text = (
+            f"Section 9.01(a), (b), {filler}and (c) hereof. "
+            "(d) The Borrower shall comply.\n"
+        )
+        nodes = parse_clauses(text)
+        c_nodes = [n for n in nodes if n.label.strip().strip("()").strip() == "c"]
+        assert c_nodes, "Expected node for (c)"
+        assert any(
+            n.xref_suspected for n in c_nodes
+        ), "(c) should be xref_suspected with wide lookback"
+
+
+class TestUltraShortBodyDemotion:
+    """P3c: Bodies < 15 chars between enumerators are xref list items."""
+
+    def test_ultra_short_bodies_low_confidence(self) -> None:
+        """Unanchored enumerators with tiny bodies (<15 chars) should have low confidence."""
+        text = "some preamble text (a) ref (b) ref (c) ref end."
+        nodes = parse_clauses(text)
+        assert len(nodes) >= 3
+        # All three are unanchored (not at line start) and have bodies < 15 chars
+        for n in nodes:
+            assert n.parse_confidence <= 0.5, (
+                f"Node {n.id} has confidence {n.parse_confidence} > 0.5 "
+                f"despite ultra-short body"
+            )
+
+    def test_normal_length_bodies_not_demoted(self) -> None:
+        """Normal-length clause bodies should NOT be affected by ultra-short demotion."""
+        text = (
+            "(a) The Borrower shall comply with all terms and conditions.\n"
+            "(b) The Agent shall notify the parties of any default event.\n"
+            "(c) The Lender shall provide funding within the agreed period.\n"
+        )
+        nodes = parse_clauses(text)
+        structural = [n for n in nodes if n.is_structural_candidate]
+        assert len(structural) >= 3, "Normal-length clauses should remain structural"
+
 
 # ===========================================================================
 # ClauseTree wrapper tests
@@ -786,6 +995,35 @@ class TestDuplicateLineageDemotion:
         assert dup is not None
         assert not dup.is_structural_candidate
         assert dup.demotion_reason == "duplicate_id_collision"
+
+    def test_depth1_preserves_anchored_duplicate_over_inline_reference(self) -> None:
+        """Depth-1 mode keeps anchored real clauses even if inline refs collide."""
+        text = (
+            "The representations in clause (c) survive this section.\n"
+            "(a) First structural clause with substantial body text.\n"
+            "(b) Second structural clause with substantial body text.\n"
+            "(c) Third structural clause with substantial body text.\n"
+            "(d) Fourth structural clause with substantial body text.\n"
+        )
+        nodes = parse_clauses(text, max_depth=1)
+        c_nodes = [n for n in nodes if n.label.strip().lower() == "(c)"]
+        assert c_nodes, "Expected at least one (c) node"
+
+        anchored_structural = [
+            n for n in c_nodes if n.anchor_ok and n.is_structural_candidate
+        ]
+        assert anchored_structural, (
+            "Anchored structural (c) should survive duplicate collision in depth-1 mode"
+        )
+        for node in anchored_structural:
+            assert "duplicate_id_collision" not in node.demotion_reason
+
+        unanchored_non_structural = [
+            n for n in c_nodes if (not n.anchor_ok) and (not n.is_structural_candidate)
+        ]
+        assert unanchored_non_structural, (
+            "Expected an earlier unanchored/non-structural (c) mention in this fixture"
+        )
 
 
 # ===========================================================================
