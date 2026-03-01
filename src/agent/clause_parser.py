@@ -331,6 +331,128 @@ def _detect_inline_enums(
     return inline_positions
 
 
+def _detect_preamble_inline_enums(
+    matches: list[EnumeratorMatch],
+    text: str,
+    line_starts: list[int],
+    depth_overrides: dict[str, int],
+) -> set[int]:
+    """Detect roman enumerators in a preamble before the first alpha clause.
+
+    Some credit agreement sections have a short preamble paragraph containing
+    inline enumerations like ``(i) ABC and (ii) DEF`` before the main clause
+    structure starting with ``(a)``. These preamble ``(i)``/``(ii)`` markers
+    are inline text references, NOT structural clauses. Without this function
+    the parser treats them as structural roman clauses at depth 2, which creates
+    false clause nodes and sibling gaps.
+
+    Detection logic:
+    1. Find the position of the first alpha ``(a)`` enumerator (ordinal=1).
+    2. Collect all roman enumerators that appear BEFORE that position.
+    3. Check if these pre-alpha roman enumerators look inline:
+       - They have connective words between them (and, or, but, nor), OR
+       - They are on the same line as other enumerators, OR
+       - They have short body text (< 50 chars to next enumerator).
+    4. If conditions met, return their positions for xref demotion.
+
+    Guard: Skip detection when ``depth_overrides`` sets ``roman=1`` (basket
+    section from Task 8) — in basket sections the roman numerals ARE the
+    structural clauses.
+
+    Returns:
+        Set of positions that should be marked as xref.
+    """
+    # Guard: basket sections use roman as structural root — skip.
+    if depth_overrides.get(LEVEL_ROMAN) == 1:
+        return set()
+
+    # Find first alpha (a) — ordinal 1, anchored preferred but any accepted.
+    first_alpha_pos: int | None = None
+    for em in sorted(matches, key=lambda m: m.position):
+        if em.level_type == "alpha" and em.ordinal == 1:
+            first_alpha_pos = em.position
+            break
+
+    if first_alpha_pos is None:
+        # No alpha (a) found — nothing to do.
+        return set()
+
+    # Collect roman enumerators before first alpha (a).
+    pre_alpha_romans: list[EnumeratorMatch] = []
+    for em in matches:
+        if em.level_type == LEVEL_ROMAN and em.position < first_alpha_pos:
+            pre_alpha_romans.append(em)
+
+    if not pre_alpha_romans:
+        return set()
+
+    pre_alpha_romans.sort(key=lambda m: m.position)
+
+    # Check inline heuristics.  Any of these conditions qualifies the group:
+    #  (A) Connective words between consecutive enumerators
+    #  (B) Multiple enumerators on the same line
+    #  (C) Short body text (< 50 chars) between consecutive enumerators
+
+    # Build sorted list of ALL enumerator positions before first alpha for
+    # computing body lengths.
+    all_pre_alpha_positions = sorted(
+        {em.position for em in matches if em.position < first_alpha_pos}
+    )
+    # Also include first_alpha_pos as a boundary.
+    all_pre_alpha_positions.append(first_alpha_pos)
+
+    has_connective = False
+    has_same_line = False
+    has_short_body = False
+
+    for j in range(len(pre_alpha_romans) - 1):
+        cur = pre_alpha_romans[j]
+        nxt = pre_alpha_romans[j + 1]
+
+        # (A) Check connective words between consecutive roman enumerators
+        gap_text = text[cur.match_end:nxt.position].strip().lower()
+        # Check if the gap ends with a connective word (prose before next enum)
+        _connectives_re = re.compile(
+            r"(?:and|or|but|nor|and/or)\s*$",
+            flags=re.IGNORECASE,
+        )
+        if _connectives_re.search(gap_text):
+            has_connective = True
+
+        # Also check if gap IS just a connective (very short inline list)
+        if gap_text in ("and", "or", "but", "nor", "and/or", ", and", ", or"):
+            has_connective = True
+
+        # (B) Check if on same line
+        cur_line = bisect.bisect_right(line_starts, cur.position) - 1
+        nxt_line = bisect.bisect_right(line_starts, nxt.position) - 1
+        if cur_line == nxt_line:
+            has_same_line = True
+
+        # (C) Check short body text
+        # Body = text from cur.match_end to next enumerator position
+        next_enum_pos = first_alpha_pos  # default boundary
+        for pos in all_pre_alpha_positions:
+            if pos > cur.position:
+                next_enum_pos = pos
+                break
+        body_len = next_enum_pos - cur.match_end
+        if body_len < 50:
+            has_short_body = True
+
+    # For a single roman enumerator before alpha, check body length
+    if len(pre_alpha_romans) == 1:
+        em = pre_alpha_romans[0]
+        body_len = first_alpha_pos - em.match_end
+        if body_len < 50:
+            has_short_body = True
+
+    if has_connective or has_same_line or has_short_body:
+        return {em.position for em in pre_alpha_romans}
+
+    return set()
+
+
 # ---------------------------------------------------------------------------
 # Inline disambiguation (Phase 1)
 # ---------------------------------------------------------------------------
@@ -1056,6 +1178,7 @@ def _compute_confidence(
     global_offset: int,
     *,
     max_depth: int = 4,
+    preamble_inline_positions: set[int] | None = None,
 ) -> list[tuple[_MutableNode, bool, bool, bool, bool, float, str]]:
     """Compute per-node confidence flags with 5-signal scoring.
 
@@ -1218,6 +1341,14 @@ def _compute_confidence(
         body_end_local_p3c = n.span_end - global_offset
         body_len_p3c = max(0, body_end_local_p3c - n.match_end_local)
         if body_len_p3c < 15 and not anchor_ok and confidence > 0.45:
+            confidence = 0.45
+
+        # P4-1: Preamble inline enumeration demotion — roman enumerators
+        # detected as preamble inline text (before first alpha clause) should
+        # not be structural regardless of run/gap signals.
+        _preamble_set = preamble_inline_positions or set()
+        local_pos = n.span_start - global_offset
+        if local_pos in _preamble_set and confidence >= 0.5:
             confidence = 0.45
 
         # Threshold-based demotion
@@ -1492,6 +1623,12 @@ def parse_clauses(
     # Step 2.5: Detect basket section depth overrides (roman at depth 1)
     depth_overrides = _detect_section_depth_overrides(raw_matches, text)
 
+    # Step 2.6: Detect preamble inline enumerations (roman before first alpha)
+    preamble_positions = _detect_preamble_inline_enums(
+        raw_matches, text, line_starts, depth_overrides,
+    )
+    inline_positions |= preamble_positions
+
     # Step 3: Build tree via stack-walk with inline disambiguation
     mutable_nodes = _build_tree(
         raw_matches,
@@ -1528,6 +1665,7 @@ def parse_clauses(
         text,
         global_offset,
         max_depth=max_depth,
+        preamble_inline_positions=preamble_positions,
     )
 
     # Convert to frozen ClauseNode

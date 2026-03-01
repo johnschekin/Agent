@@ -22,11 +22,13 @@ from agent.clause_parser import (
     ClauseNode,
     ClauseTree,
     EnumeratorMatch,
+    _detect_preamble_inline_enums,
     _detect_section_depth_overrides,
     parse_clauses,
     resolve_path,
     scan_enumerators,
 )
+from agent.enumerator import compute_line_starts
 
 # ===========================================================================
 # Phase 0: Basic scanning and consolidation
@@ -1631,4 +1633,182 @@ class TestLevelSkipCollapse:
         assert node_i.depth == 2, f"(i) should be depth 2, got {node_i.depth}"
         assert node_1.depth == 3, (
             f"(1) should collapse from canonical depth 4 to depth 3, got {node_1.depth}"
+        )
+
+
+# ===========================================================================
+# Preamble inline enumeration detection (P4-1)
+# ===========================================================================
+
+
+class TestPreambleInlineEnums:
+    """Tests for _detect_preamble_inline_enums and its integration."""
+
+    def test_preamble_roman_with_connectives_marked_xref(self) -> None:
+        """Preamble (i)...(ii) before (a) with connectives → marked as xref."""
+        text = (
+            "This covenant is subject to (i) the conditions set forth below "
+            "and (ii) the exceptions listed in Schedule A.\n\n"
+            "(a) The Borrower shall maintain a minimum balance of $1,000,000.\n\n"
+            "(b) The Borrower shall deliver quarterly financial statements.\n"
+        )
+        nodes = parse_clauses(text)
+        structural = [n for n in nodes if n.is_structural_candidate]
+
+        # (a) and (b) should be structural
+        labels = {n.label.strip().strip("()") for n in structural}
+        assert "a" in labels, "Should find structural (a)"
+        assert "b" in labels, "Should find structural (b)"
+
+        # Preamble (i)/(ii) should be marked as xref_suspected
+        all_roman = [n for n in nodes if n.level_type == "roman"]
+        assert len(all_roman) >= 2, "Should find at least 2 roman nodes"
+        for rn in all_roman:
+            assert rn.xref_suspected, (
+                f"Preamble roman {rn.label} should have xref_suspected=True"
+            )
+
+        # Preamble (i)/(ii) should NOT be structural (xref + unanchored → demoted)
+        structural_roman = [
+            n for n in structural if n.level_type == "roman"
+        ]
+        assert len(structural_roman) == 0, (
+            f"Preamble roman enumerators should not be structural, "
+            f"found: {[(n.label, n.depth, n.parse_confidence) for n in structural_roman]}"
+        )
+
+    def test_preamble_roman_with_short_body_marked_inline(self) -> None:
+        """Preamble (i)...(ii) before (a) with short body → marked as inline."""
+        text = (
+            "Subject to (i) ABC and (ii) DEF:\n\n"
+            "(a) First obligation of the Borrower under this Agreement.\n\n"
+            "(b) Second obligation of the Borrower under this Agreement.\n"
+        )
+        nodes = parse_clauses(text)
+        structural = [n for n in nodes if n.is_structural_candidate]
+
+        # (a) and (b) should be structural
+        structural_labels = {n.label.strip().strip("()") for n in structural}
+        assert "a" in structural_labels
+        assert "b" in structural_labels
+
+        # preamble romans should not be structural
+        structural_roman = [
+            n for n in structural if n.level_type == "roman"
+        ]
+        assert len(structural_roman) == 0, (
+            f"Short-body preamble romans should not be structural: "
+            f"{[(n.label, n.depth) for n in structural_roman]}"
+        )
+
+    def test_basket_section_guard_fires(self) -> None:
+        """Basket section (all roman, no alpha) → preamble detection skipped."""
+        text = (
+            "(i) Indebtedness under the Credit Agreement in an aggregate amount "
+            "not to exceed $500,000,000 at any time outstanding;\n\n"
+            "(ii) Indebtedness of any Subsidiary Guarantor arising under any "
+            "Guarantee of the Credit Agreement obligations;\n\n"
+            "(iii) Indebtedness existing on the date hereof and set forth on "
+            "Schedule 7.03 and any Permitted Refinancing thereof;\n\n"
+            "(iv) purchase money Indebtedness and Capital Lease Obligations "
+            "in an amount not exceeding $50,000,000;\n"
+        )
+        # This is a basket section — roman numerals ARE the structure.
+        raw_matches = scan_enumerators(text, deduplicate_alpha_roman=False)
+        line_starts = compute_line_starts(text)
+        depth_overrides = _detect_section_depth_overrides(raw_matches, text)
+
+        # Guard should fire because depth_overrides has roman=1
+        assert depth_overrides.get("roman") == 1, (
+            "Basket section should detect roman=1 override"
+        )
+
+        preamble = _detect_preamble_inline_enums(
+            raw_matches, text, line_starts, depth_overrides,
+        )
+        assert len(preamble) == 0, (
+            "Basket section guard should prevent preamble detection"
+        )
+
+        # Also verify via parse_clauses: roman nodes should be structural
+        nodes = parse_clauses(text)
+        structural = [n for n in nodes if n.is_structural_candidate]
+        roman_structural = [
+            n for n in structural if n.level_type == "roman"
+        ]
+        assert len(roman_structural) >= 3, (
+            f"Basket section should have >= 3 structural roman nodes, "
+            f"got {len(roman_structural)}"
+        )
+
+    def test_roman_after_alpha_not_affected(self) -> None:
+        """Roman enumerators AFTER alpha → normal structural, not preamble."""
+        text = (
+            "(a) the Borrower shall comply with the following:\n"
+            "(i) deliver annual financial statements within 90 days after "
+            "the end of each fiscal year;\n"
+            "(ii) deliver quarterly financial statements within 45 days after "
+            "the end of each fiscal quarter;\n\n"
+            "(b) the Borrower shall maintain the following ratios:\n"
+        )
+        nodes = parse_clauses(text)
+        structural = [n for n in nodes if n.is_structural_candidate]
+
+        # (a) and (b) should be structural at depth 1
+        node_a = next(
+            (n for n in structural if n.label.strip().strip("()") == "a"), None
+        )
+        node_b = next(
+            (n for n in structural if n.label.strip().strip("()") == "b"), None
+        )
+        assert node_a is not None, "Should find structural (a)"
+        assert node_b is not None, "Should find structural (b)"
+
+        # (i) and (ii) after (a) should be structural at depth 2
+        roman_nodes = [
+            n for n in structural if n.level_type == "roman"
+        ]
+        assert len(roman_nodes) >= 2, (
+            f"Roman after alpha should be structural, got {len(roman_nodes)}"
+        )
+        for rn in roman_nodes:
+            assert rn.depth == 2, (
+                f"Post-alpha roman {rn.label} should be depth 2, got {rn.depth}"
+            )
+
+    def test_detect_function_directly_with_connectives(self) -> None:
+        """Direct unit test of _detect_preamble_inline_enums with connectives."""
+        text = (
+            "This section applies to (i) loans and (ii) advances.\n"
+            "(a) First clause here with enough text to be structural.\n"
+        )
+        raw_matches = scan_enumerators(text, deduplicate_alpha_roman=False)
+        line_starts = compute_line_starts(text)
+        depth_overrides: dict[str, int] = {}
+
+        result = _detect_preamble_inline_enums(
+            raw_matches, text, line_starts, depth_overrides,
+        )
+        # Should detect the roman positions as preamble inline
+        roman_matches = [
+            em for em in raw_matches
+            if em.level_type == "roman" and em.ordinal <= 2
+        ]
+        roman_positions = {em.position for em in roman_matches}
+        assert result == roman_positions, (
+            f"Expected preamble positions {roman_positions}, got {result}"
+        )
+
+    def test_detect_function_no_alpha_returns_empty(self) -> None:
+        """If there is no alpha (a), the function returns empty set."""
+        text = "This section covers (i) loans and (ii) advances only.\n"
+        raw_matches = scan_enumerators(text, deduplicate_alpha_roman=False)
+        line_starts = compute_line_starts(text)
+        depth_overrides: dict[str, int] = {}
+
+        result = _detect_preamble_inline_enums(
+            raw_matches, text, line_starts, depth_overrides,
+        )
+        assert len(result) == 0, (
+            "No alpha (a) present — should return empty set"
         )
