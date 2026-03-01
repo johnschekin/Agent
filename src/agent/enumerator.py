@@ -102,6 +102,19 @@ _ROMAN_PAREN_RE = re.compile(
 _CAPS_PAREN_RE = re.compile(r"\(\s*([A-Z]{1,2})\s*\)")
 _NUMERIC_PAREN_RE = re.compile(r"\(\s*(\d{1,2})\s*\)")
 
+# Temporal reinforcement guards — reject "thirty (30) days" false positives
+_SPELLED_NUMBER_LOOKBACK_RE = re.compile(
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|"
+    r"fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|"
+    r"sixty|seventy|eighty|ninety|hundred|thousand)\s*$",
+    re.IGNORECASE,
+)
+_TEMPORAL_LOOKAHEAD_RE = re.compile(
+    r"^\s*(?:days?|months?|years?|weeks?|hours?|minutes?|calendar\s+days?|"
+    r"business\s+days?|trading\s+days?|consecutive\s+days?|Banking\s+Days?)\b",
+    re.IGNORECASE,
+)
+
 # Period-delimited forms (secondary — ~5% of leveraged finance CAs)
 # These REQUIRE line-start anchoring (multiline ^) to avoid false positives.
 # Supports start-of-text and indented lines.
@@ -364,6 +377,12 @@ def scan_enumerators(
     for m in _NUMERIC_PAREN_RE.finditer(text):
         num = int(m.group(1))
         if 1 <= num <= 50:
+            # Reject temporal reinforcement: "thirty (30) days", "one hundred (100) days"
+            lookback_start = max(0, m.start() - 40)
+            lookback_text = text[lookback_start:m.start()]
+            lookahead_text = text[m.end():m.end() + 40]
+            if _SPELLED_NUMBER_LOOKBACK_RE.search(lookback_text) or _TEMPORAL_LOOKAHEAD_RE.match(lookahead_text):
+                continue
             matches.append(EnumeratorMatch(
                 raw_label=m.group(0),
                 ordinal=num,

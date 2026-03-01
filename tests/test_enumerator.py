@@ -295,3 +295,61 @@ class TestPluralSRejection:
         matches = scan_enumerators(text)
         alpha_s = [m for m in matches if m.level_type == LEVEL_ALPHA and m.raw_label.strip("() ") == "s"]
         assert len(alpha_s) == 1, f"Expected alpha match for standalone '(s)', got {alpha_s}"
+
+
+# ── Temporal numeric rejection ─────────────────────────────────────
+
+
+class TestTemporalNumericRejection:
+    """Guard against false-positive numeric matches on temporal reinforcement like 'thirty (30) days'."""
+
+    def test_temporal_rejection_lookback_and_lookahead(self) -> None:
+        """'thirty (30) days' — both lookback AND lookahead fire → no numeric match."""
+        text = "within thirty (30) days of the closing"
+        matches = scan_enumerators(text)
+        numeric = [m for m in matches if m.level_type == LEVEL_NUMERIC]
+        assert numeric == [], f"Expected no numeric match for temporal 'thirty (30) days', got {numeric}"
+
+    def test_temporal_rejection_lookahead_only(self) -> None:
+        """'within (30) Business Days' — no spelled number before, but temporal word after → rejected."""
+        text = "within (30) Business Days of the notice"
+        matches = scan_enumerators(text)
+        numeric = [m for m in matches if m.level_type == LEVEL_NUMERIC]
+        assert numeric == [], f"Expected no numeric match for '(30) Business Days', got {numeric}"
+
+    def test_temporal_rejection_lookback_only(self) -> None:
+        """'thirty (30) of the' — spelled number before, no temporal word after → rejected."""
+        text = "the first thirty (30) of the aggregate"
+        matches = scan_enumerators(text)
+        numeric = [m for m in matches if m.level_type == LEVEL_NUMERIC]
+        assert numeric == [], f"Expected no numeric match for 'thirty (30) of the', got {numeric}"
+
+    def test_real_numeric_enumerator_kept(self) -> None:
+        """';\n(1) The Borrower shall' — real clause enumerator is kept."""
+        text = ";\n(1) The Borrower shall comply"
+        matches = scan_enumerators(text)
+        numeric = [m for m in matches if m.level_type == LEVEL_NUMERIC]
+        assert len(numeric) == 1, f"Expected 1 numeric match for clause '(1)', got {numeric}"
+        assert numeric[0].ordinal == 1
+
+    def test_numeric_after_semicolon_kept(self) -> None:
+        """'; (1) clause text' — numeric after semicolon boundary is kept."""
+        text = "some clause text; (1) clause text continues"
+        matches = scan_enumerators(text)
+        numeric = [m for m in matches if m.level_type == LEVEL_NUMERIC]
+        assert len(numeric) == 1, f"Expected 1 numeric match for '; (1) clause', got {numeric}"
+        assert numeric[0].ordinal == 1
+
+    def test_various_temporal_words_rejected(self) -> None:
+        """Various temporal words after numeric parens → all rejected."""
+        cases = [
+            ("five (5) months", "months"),
+            ("ten (10) calendar days", "calendar days"),
+            ("ninety (90) days", "days"),
+            ("sixty (60) Business Days", "Business Days"),
+            ("one hundred eighty (180) consecutive days", "consecutive days"),
+        ]
+        for text, desc in cases:
+            matches = scan_enumerators(text)
+            numeric = [m for m in matches if m.level_type == LEVEL_NUMERIC]
+            assert numeric == [], f"Expected no numeric match for temporal '{text}' ({desc}), got {numeric}"
