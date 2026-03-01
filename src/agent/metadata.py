@@ -747,7 +747,6 @@ def extract_borrower(
     if primary == primary.upper() and len(primary) > 5:
         primary = _title_case_name(primary)
 
-    normalized: str = _normalize_borrower_name(primary)
     full: str = borrowers_full[0] if borrowers_full else primary
 
     if full == full.upper() and len(full) > 5:
