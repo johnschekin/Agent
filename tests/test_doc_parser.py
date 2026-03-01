@@ -435,10 +435,10 @@ class TestChapterCitationGuard:
         assert 2 in art_nums
 
     def test_chapter_of_agreement_rejected(self) -> None:
-        """'Chapter 3 of this Agreement' citation should be rejected."""
+        """'Chapter 3 of this Agreement' citation at line start should be rejected."""
         text = (
-            "As described in Chapter 3 of this Agreement, the Borrower shall "
-            "maintain insurance coverage at all times.\n\n"
+            "Chapter 3 of this Agreement governs the Borrower's obligations.\n\n"
+            "Chapter 5 of this Agreement sets forth the representations.\n\n"
         )
         outline = DocOutline.from_text(text)
         assert len(outline.articles) == 0

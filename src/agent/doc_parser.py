@@ -1469,7 +1469,7 @@ class DocOutline:
                 # "Chapter V of the Act" / "Chapter 11 of the Bankruptcy Code".
                 after_text = self._text[m.end():m.end() + 60]
                 if re.match(
-                    r"\s+of\s+(?:the\s+)?"
+                    r"\s+of\s+(?:(?:the|this|such|said)\s+)?"
                     r"(?:Act|Agreement|Bankruptcy\s+Code|UCC"
                     r"|Uniform\s+Commercial\s+Code"
                     r"|Internal\s+Revenue\s+Code|IRC"
