@@ -834,17 +834,7 @@ def extract_admin_agent(text: str) -> str | None:
     return None
 
 
-# ---------------------------------------------------------------------------
-# Law firm suffix regex (shared by counsel extraction functions)
-# ---------------------------------------------------------------------------
-
-_LAW_FIRM_SUFFIX_RE = re.compile(
-    r'([A-Z][A-Za-z\',.\-]+(?:\s+(?:&\s+)?[A-Z][A-Za-z\',.\-]+)*)'
-    r'\s+(LLP|L\.L\.P\.|P\.C\.|PLLC|PLC)\b',
-)
-
-
-def extract_borrower_counsel(text: str) -> dict[str, str | None]:
+def extract_borrower_counsel(text: str) -> dict[str, Any]:
     """Extract borrower counsel (law firm) from the conditions precedent.
 
     Searches the full document for "opinion" or "legal opinion" language
@@ -890,7 +880,7 @@ def extract_borrower_counsel(text: str) -> dict[str, str | None]:
     }
 
 
-def extract_agent_counsel(text: str) -> dict[str, str | None]:
+def extract_agent_counsel(text: str) -> dict[str, Any]:
     """Extract agent counsel (law firm) from the notice section.
 
     Searches for "Administrative Agent" in the notice/miscellaneous
