@@ -893,51 +893,113 @@ class L2SingleParaBroadClassifier:
         )
 
 
-# ── Classifiers for alpha_not_starting_at_a (priorities 200-210) ────
+# ── Classifiers for alpha_not_starting_at_a (priorities 195-210) ────
+
+_DEFINITIONS_SECTIONS = {"1.01", "1.1", "1.01.", "1.1."}
 
 
-class P7AlphaSkipClassifier:
-    """Alpha sequence not starting at (a) — upstream xref false positive.
+class L8DefinitionsSectionClassifier:
+    """Definitions section — alpha enumeration starts at embedded definition.
 
-    If a section has structural clauses but the first alpha label isn't (a),
-    a preceding cross-reference likely consumed (a) as its suffix.
+    Sections 1.01/1.1 are definitions sections where alpha labels begin at
+    whatever letter the first defined term starts with, not (a).
     """
 
-    rule_id = "P7_alpha_skip"
-    priority = 200
+    rule_id = "L8_definitions_section"
+    priority = 195
     metric_type = "alpha_not_starting_at_a"
 
     def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
-        label = _label(anomaly)
-        expected = anomaly.get("expected_ordinal")
-        return ClassifierResult(
-            matched=True,
-            diagnosis_category="parser_error",
-            diagnosis_subcategory="P7",
-            confidence=0.70,
-            rationale=f"First alpha label is '{label}' (expected ordinal "
-            f"{expected}) — upstream xref likely consumed (a)",
-        )
-
-
-class L8GenuineAlphaSkipClassifier:
-    """Genuine alpha start offset — some restated agreements skip labels.
-
-    Catch-all for remaining alpha_not_starting_at_a anomalies.
-    """
-
-    rule_id = "L8_genuine_alpha_skip"
-    priority = 205
-    metric_type = "alpha_not_starting_at_a"
-
-    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        section = anomaly.get("section_number") or ""
+        if section not in _DEFINITIONS_SECTIONS:
+            return None
         return ClassifierResult(
             matched=True,
             diagnosis_category="legitimate_structure",
             diagnosis_subcategory="L8",
-            confidence=0.50,
-            rationale="Genuine alpha start offset — some restated agreements "
-            "legitimately skip initial alpha labels",
+            confidence=0.90,
+            rationale=f"Section {section} is a definitions section — alpha "
+            f"enumeration starts at embedded definition, not (a)",
+        )
+
+
+class L8LateAlphaClassifier:
+    """Late-alphabet first alpha — likely cross-section continuation.
+
+    If the first alpha label is late in the alphabet (k or later, ordinal >= 11)
+    and the section is not a definitions section, it likely continues from a
+    prior section or is an exception clause.
+    """
+
+    rule_id = "L8_late_alpha"
+    priority = 198
+    metric_type = "alpha_not_starting_at_a"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        section = anomaly.get("section_number") or ""
+        if section in _DEFINITIONS_SECTIONS:
+            return None
+        actual = anomaly.get("actual_ordinal")
+        if actual is None or actual < 11:
+            return None
+        label = _label(anomaly)
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L8",
+            confidence=0.65,
+            rationale=f"First alpha is late-alphabet '{label}' — likely "
+            f"cross-section continuation or exception clause",
+        )
+
+
+class P7AlphaSkipXrefClassifier:
+    """Alpha sequence not starting at (a) — upstream xref false positive.
+
+    If a non-definitions section has structural clauses but the first alpha
+    label isn't (a), a preceding cross-reference likely consumed (a) as its
+    suffix.
+    """
+
+    rule_id = "P7_alpha_skip_xref"
+    priority = 200
+    metric_type = "alpha_not_starting_at_a"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        section = anomaly.get("section_number") or ""
+        if section in _DEFINITIONS_SECTIONS:
+            return None
+        label = _label(anomaly)
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P7",
+            confidence=0.75,
+            rationale=f"First alpha label is '{label}' — (a) likely consumed "
+            f"by cross-reference false positive",
+        )
+
+
+class P7AlphaCatchallClassifier:
+    """Catch-all for remaining alpha_not_starting_at_a anomalies.
+
+    Matches any alpha_not_starting_at_a anomaly not caught by more specific
+    classifiers above.
+    """
+
+    rule_id = "P7_alpha_catchall"
+    priority = 205
+    metric_type = "alpha_not_starting_at_a"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        label = _label(anomaly)
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P7",
+            confidence=0.60,
+            rationale=f"First alpha is '{label}', expected (a) — likely "
+            f"parser error",
         )
 
 
@@ -1409,9 +1471,11 @@ def get_classifiers(
         P6ArticleGapClassifier(),
         L7MinimalArticleClassifier(),
         L2SingleParaBroadClassifier(),
-        # ── alpha_not_starting_at_a classifiers (priorities 200-210) ──
-        P7AlphaSkipClassifier(),
-        L8GenuineAlphaSkipClassifier(),
+        # ── alpha_not_starting_at_a classifiers (priorities 195-205) ──
+        L8DefinitionsSectionClassifier(),
+        L8LateAlphaClassifier(),
+        P7AlphaSkipXrefClassifier(),
+        P7AlphaCatchallClassifier(),
         # ── heading_bleed classifiers (priorities 210-220) ──
         P8HeadingBleedBodyStartClassifier(),
         P8HeadingBleedClauseMarkerClassifier(),

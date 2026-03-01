@@ -70,7 +70,7 @@ _ROMAN_MAP = {
 
 def _label_ordinal(label: str, level_type: str) -> int | None:
     """Convert a clause label like '(a)' or '(iii)' to an integer ordinal."""
-    raw = label.strip().replace("(", "").replace(")", "").replace(" ", "").lower()
+    raw = label.strip().replace("(", "").replace(")", "").replace(" ", "").replace(".", "").lower()
     if not raw:
         return None
 
@@ -409,7 +409,7 @@ def _enumerate_alpha_not_starting_at_a(
         )
         SELECT doc_id, section_number, first_label
         FROM first_alpha
-        WHERE first_label != '(a)'
+        WHERE LOWER(REPLACE(REPLACE(REPLACE(REPLACE(first_label, ' ', ''), '(', ''), ')', ''), '.', '')) != 'a'
     """).fetchall()
 
     anomalies: list[AnomalyRow] = []
