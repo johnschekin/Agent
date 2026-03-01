@@ -66,6 +66,8 @@ BORROWER_NOISE_FRAGMENTS: list[str] = [
     'hereto', 'table of contents', 'execution version',
     'designation of', 'subsidiaries of', 'party hereto',
     'lenders party', 'agents party',
+    'dated as of', 'by and among', 'as administrative agent',
+    'as collateral agent', 'consenting lender', 'debtor',
 ]
 
 # Role qualifier that appears before "Borrower" in the preamble
@@ -228,7 +230,7 @@ def _clean_entity_name(name: str) -> str:
     # If name contains ", as " (a role marker), take only part before
     role_split: list[str] = re.split(
         r'\s*,?\s+as\s+(?:the\s+)?'
-        r'(?:Holdings|Parent|Guarantor|Agent|Lender|Company|Issuer)',
+        r'(?:Holdings|Parent|Guarantor|Administrative\s+Agent|Collateral\s+Agent|Agent|Lender|Company|Issuer)',
         name, flags=re.IGNORECASE,
     )
     if role_split:
@@ -256,6 +258,54 @@ def _clean_entity_name(name: str) -> str:
         '', name, flags=re.IGNORECASE,
     ).strip()
     return name.strip().rstrip(',').strip()
+
+
+# Collapse letter-spaced PDF artifacts: "D Ated" -> "Dated", "A Greement" -> "Agreement"
+# Pattern: isolated single uppercase letter + space + Titlecased fragment (uppercase then lowercase)
+_LETTERSPACED_RE: re.Pattern[str] = re.compile(r'\b([A-Z])\s+([A-Z])([a-z])')
+
+
+def _normalize_letterspaced(text: str) -> str:
+    """Collapse letter-spaced PDF artifacts like 'D Ated' -> 'Dated'."""
+    return _LETTERSPACED_RE.sub(
+        lambda m: m.group(1) + m.group(2).lower() + m.group(3), text
+    )
+
+
+def _is_known_agent(name: str) -> bool:
+    """Check if name is a known bank/agent, not a borrower."""
+    upper: str = name.upper().strip()
+    for agent_key in KNOWN_AGENTS:
+        if agent_key in upper or upper in agent_key:
+            return True
+    return False
+
+
+def _is_bad_borrower(name: str) -> bool:
+    """Check if extracted borrower name is invalid."""
+    nl: str = name.lower().strip()
+    # Too short
+    if len(name) <= 2:
+        return True
+    # Known noise words
+    if nl in ('the', 'each', 'collectively', 'among', 'be merged'):
+        return True
+    # Contains preamble/title text
+    if any(frag in nl for frag in ('agreement', 'dated', 'as of', 'credit')):
+        return True
+    # Contains agent role
+    if 'administrative agent' in nl or 'collateral agent' in nl:
+        return True
+    # Is a known bank name
+    if _is_known_agent(name):
+        return True
+    # Role descriptors
+    if nl in ('consenting lenders', 'debtors-in-possession'):
+        return True
+    # Contains "lender" or "debtor"
+    if any(w in nl for w in ('lender', 'debtor')):
+        return True
+    return False
 
 
 def _normalize_borrower_name(full_name: str) -> str:
@@ -502,7 +552,7 @@ def extract_borrower(
     Returns dict with 'borrower', 'borrower_full', 'borrower_confidence',
     optionally 'co_borrowers'.
     """
-    preamble: str = text[:15000]
+    preamble: str = _normalize_letterspaced(text[:15000])
     borrowers: list[str] = []
     borrowers_full: list[str] = []
 
@@ -519,7 +569,7 @@ def extract_borrower(
     for source in [preamble_flat, preamble_no_parens]:
         for m in pat_direct.finditer(source):
             name: str = _clean_entity_name(m.group(1))
-            if not _is_noise(name):
+            if not _is_noise(name) and not _is_bad_borrower(name):
                 borrowers.append(name)
         if borrowers:
             break
@@ -536,7 +586,7 @@ def extract_borrower(
         for source in [preamble_no_parens, preamble_flat]:
             for m in pat_noprefix.finditer(source):
                 name = _clean_entity_name(m.group(1))
-                if not _is_noise(name):
+                if not _is_noise(name) and not _is_bad_borrower(name):
                     borrowers.append(name)
             if borrowers:
                 break
@@ -634,7 +684,7 @@ def extract_borrower(
     )
     for m in pat_entered.finditer(preamble):
         name = m.group(1).strip()
-        if 3 < len(name) < 200:
+        if 3 < len(name) < 200 and not _is_noise(name):
             borrowers.append(name)
 
     # Pattern 3: "This Credit Agreement ... among [Name],"
@@ -646,7 +696,7 @@ def extract_borrower(
     )
     for m in pat_this.finditer(preamble[:8000]):
         name = m.group(1).strip()
-        if 3 < len(name) < 200 and 'lender' not in name.lower():
+        if 3 < len(name) < 200 and not _is_noise(name):
             borrowers.append(name)
 
     # Pattern 4: Full description "Name, a State EntityType"
@@ -743,7 +793,16 @@ def extract_borrower(
     if not unique_borrowers:
         return {"borrower": None, "borrower_full": None, "borrower_confidence": "none"}
 
+    # Skip bad borrower candidates
     primary: str = unique_borrowers[0]
+    for candidate in unique_borrowers:
+        if not _is_bad_borrower(candidate):
+            primary = candidate
+            break
+    else:
+        # All candidates are bad — return None
+        return {"borrower": None, "borrower_full": None, "borrower_confidence": "none"}
+
     if primary == primary.upper() and len(primary) > 5:
         primary = _title_case_name(primary)
 
