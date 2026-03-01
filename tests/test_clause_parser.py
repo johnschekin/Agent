@@ -903,7 +903,7 @@ class TestXrefListContinuation:
             assert n.xref_suspected, f"Node {n.id} should be xref_suspected"
 
     def test_wide_lookback_catches_distant_anchor(self) -> None:
-        """Section anchor up to 300 chars back should still catch (c)."""
+        """Section anchor up to 500 chars back should still catch (c)."""
         # Build text where Section anchor is ~250 chars before (c)
         filler = "the provisions of this agreement notwithstanding any term " * 3
         text = (
@@ -918,11 +918,90 @@ class TestXrefListContinuation:
         ), "(c) should be xref_suspected with wide lookback"
 
 
+class TestXrefListContinuation102:
+    """Task 10.2: Wider window + scattered list detection for xref lists."""
+
+    def test_xref_list_500_char_lookback(self) -> None:
+        """Section xref list where anchor is ~350 chars back — would miss with
+        300-char window but should hit with the new 500-char window."""
+        # Build filler that pushes the anchor > 300 chars from (c)
+        filler = "x" * 320  # 320 chars of filler
+        text = (
+            f"Section 4.01(a), (b), {filler}and (c) hereof. "
+            "(d) The Borrower shall comply with all terms.\n"
+            "(e) The Agent shall notify all parties.\n"
+        )
+        nodes = parse_clauses(text)
+        c_nodes = [n for n in nodes if n.label.strip().strip("()").strip() == "c"]
+        assert c_nodes, "Expected node for (c)"
+        assert any(
+            n.xref_suspected for n in c_nodes
+        ), "(c) should be xref_suspected with 500-char lookback (anchor ~350 chars back)"
+
+    def test_xref_scattered_list_with_prose(self) -> None:
+        """Sparse xref list: 'Section 6.02(c) of the Credit Agreement or (n)'
+        — the (n) should be detected as xref even with prose between."""
+        text = (
+            "Section 6.02(c) of the Credit Agreement or (n) of this Indenture. "
+            "(a) The Borrower shall maintain compliance.\n"
+            "(b) The Lender shall provide written notice.\n"
+        )
+        nodes = parse_clauses(text)
+        n_nodes = [n for n in nodes if n.label.strip().strip("()").strip() == "n"]
+        assert n_nodes, "Expected node for (n)"
+        assert any(
+            n.xref_suspected for n in n_nodes
+        ), "(n) should be xref_suspected as scattered continuation of Section 6.02(c)"
+
+    def test_xref_cross_section_list(self) -> None:
+        """Cross-section xref list: 'Section 8.2(h) and Section 8.5(g), (v)'
+        — the (v) should be detected as xref continuation."""
+        text = (
+            "Section 8.2(h) and Section 8.5(g), (v) of this Agreement. "
+            "(a) The Borrower shall deliver certificates.\n"
+            "(b) The Agent shall distribute funds.\n"
+        )
+        nodes = parse_clauses(text)
+        v_nodes = [n for n in nodes if n.label.strip().strip("()").strip() == "v"]
+        assert v_nodes, "Expected node for (v)"
+        assert any(
+            n.xref_suspected for n in v_nodes
+        ), "(v) should be xref_suspected as cross-section continuation"
+
+    def test_xref_ultra_short_body_30_chars(self) -> None:
+        """Body of ~25 chars near a Section reference should be demoted
+        with the raised 30-char threshold."""
+        # 25-char body: shorter than new threshold of 30 but longer than old 15
+        text = "some preamble (a) this is about 25 chars! (b) also short body here! end."
+        nodes = parse_clauses(text)
+        # Both (a) and (b) are unanchored with bodies < 30 chars
+        for n in nodes:
+            assert n.parse_confidence <= 0.5, (
+                f"Node {n.id} has confidence {n.parse_confidence} > 0.5 "
+                f"despite ultra-short body (< 30 chars) — threshold should demote"
+            )
+
+    def test_structural_long_body_not_demoted(self) -> None:
+        """Regression guard: genuine clause with 50+ char body near a Section
+        reference should NOT be demoted by the ultra-short body heuristic."""
+        text = (
+            "(a) The Borrower shall comply with all applicable terms and conditions of this Agreement.\n"
+            "(b) The Agent shall promptly notify each of the Lenders of any default event hereunder.\n"
+            "(c) The Lender shall provide all required funding within the agreed time period.\n"
+        )
+        nodes = parse_clauses(text)
+        structural = [n for n in nodes if n.is_structural_candidate]
+        assert len(structural) >= 3, (
+            "Genuine clauses with 50+ char bodies should NOT be demoted — "
+            f"got {len(structural)} structural out of {len(nodes)} total"
+        )
+
+
 class TestUltraShortBodyDemotion:
-    """P3c: Bodies < 15 chars between enumerators are xref list items."""
+    """P3c: Bodies < 30 chars between enumerators are xref list items."""
 
     def test_ultra_short_bodies_low_confidence(self) -> None:
-        """Unanchored enumerators with tiny bodies (<15 chars) should have low confidence."""
+        """Unanchored enumerators with tiny bodies (<30 chars) should have low confidence."""
         text = "some preamble text (a) ref (b) ref (c) ref end."
         nodes = parse_clauses(text)
         assert len(nodes) >= 3

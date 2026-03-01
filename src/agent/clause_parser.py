@@ -111,12 +111,28 @@ _XREF_SECTION_IMMEDIATE_RE = re.compile(
 )
 
 # P3c: detect cross-reference list continuations like "Section 2.14(a), (b) and (c)"
-# where the Section anchor is up to 300 chars back and intermediate labels are
+# where the Section anchor is up to 500 chars back and intermediate labels are
 # separated by commas, "and", or "or".
 _XREF_LIST_CONTINUATION_RE = re.compile(
     r"(?:Section|Sections|SECTION|§|Sec\.)\s+\d+(?:\.\d+)*"
     r"\s*\([a-zA-Z0-9ivxlc]+\)"
     r"(?:\s*(?:,|and|or)\s*\([a-zA-Z0-9ivxlc]+\))*"
+    r"\s*(?:,|and|or)\s*$",
+    re.IGNORECASE,
+)
+
+# Scattered xref list detection: find ANY Section/clause anchor with a
+# parenthesized label within the lookback window. Used as a fallback when
+# the strict _XREF_LIST_CONTINUATION_RE doesn't match (e.g. prose between
+# xref items, cross-section references like "Section 8.2(h) and Section 8.5(g), (v)").
+_XREF_SCATTERED_ANCHOR_RE = re.compile(
+    r"(?:Section|Sections|SECTION|SECTIONS|§|Sec\.|"
+    r"clause|clauses|paragraph|paragraphs)\s+\d+(?:\.\d+)*"
+    r"\s*\([a-zA-Z0-9ivxlc]+\)",
+    re.IGNORECASE,
+)
+
+_XREF_SCATTERED_CONNECTOR_RE = re.compile(
     r"\s*(?:,|and|or)\s*$",
     re.IGNORECASE,
 )
@@ -253,12 +269,25 @@ def _is_xref(text: str, pos: int, match_end: int) -> bool:
         return True
 
     # P3c: cross-reference list continuation — "Section 2.14(a), (b) and (c)"
-    # Uses wider lookback (300 chars) to find the Section anchor with
+    # Uses wider lookback (500 chars) to find the Section anchor with
     # intervening parenthesized labels separated by commas/and/or.
-    wide_start = max(0, pos - 300)
+    wide_start = max(0, pos - 500)
     wide_window = text[wide_start:pos]
     if _XREF_LIST_CONTINUATION_RE.search(wide_window):
         return True
+
+    # Scattered xref list fallback — find the LAST Section/clause anchor with
+    # a parenthesized label in the 500-char lookback, then check whether the
+    # text from that anchor to the current position ends with a connector
+    # (, / and / or).  Handles sparse lists like "Section 6.02(c) ... or (n)"
+    # and cross-section refs like "Section 8.2(h) and Section 8.5(g), (v)".
+    last_anchor = None
+    for _m in _XREF_SCATTERED_ANCHOR_RE.finditer(wide_window):
+        last_anchor = _m
+    if last_anchor is not None:
+        tail = wide_window[last_anchor.end():]
+        if _XREF_SCATTERED_CONNECTOR_RE.search(tail):
+            return True
 
     # Fix 3: Sub-reference chain detection.
     # Pattern: Section 7.06(s)(i) — the (i) is immediately preceded by (s)
@@ -1372,13 +1401,13 @@ def _compute_confidence(
             if not (body_len >= 220 and heading_like):
                 confidence = min(confidence, 0.45)
 
-        # P3c: ultra-short clause body demotion — unanchored bodies < 15 chars
+        # P3c: ultra-short clause body demotion — unanchored bodies < 30 chars
         # are almost certainly xref list items, not structural clauses.
         # Anchored short bodies (e.g. "(a) Reserved.") are legitimate and
         # handled by the ghost clause filter if truly empty.
         body_end_local_p3c = n.span_end - global_offset
         body_len_p3c = max(0, body_end_local_p3c - n.match_end_local)
-        if body_len_p3c < 15 and not anchor_ok and confidence > 0.45:
+        if body_len_p3c < 30 and not anchor_ok and confidence > 0.45:
             confidence = 0.45
 
         # P4-1: Preamble inline enumeration demotion — roman enumerators
