@@ -755,19 +755,19 @@ def extract_borrower(
 
     # Score confidence
     confidence: str = "none"
-    if normalized:
-        if full and any(
-            s in full
+    if primary:
+        if any(
+            s in primary
             for s in ("Inc", "LLC", "Corp", "Ltd", "L.P.", "PLC", "N.A.")
         ):
             confidence = "high"
-        elif len(normalized) > 3 and normalized[0].isupper():
+        elif len(primary) > 3 and primary[0].isupper():
             confidence = "medium"
         else:
             confidence = "low"
 
     result: dict[str, Any] = {
-        "borrower": normalized,
+        "borrower": primary,
         "borrower_full": full,
         "borrower_confidence": confidence,
     }
