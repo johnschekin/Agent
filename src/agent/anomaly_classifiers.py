@@ -87,6 +87,25 @@ _RE_EXHIBIT = re.compile(
 )
 _RE_CLAUSE_LABELS = re.compile(r"\([abci]\)")
 
+# ── Extended regex patterns for expanded classifiers ──────────────
+_RE_PROVISO_BROAD = re.compile(
+    r"(?i)(provided\s+that|provided,?\s+however|except\s+that|subject\s+to"
+    r"|so\s+long\s+as|notwithstanding|unless\s|;\s*provided|,\s*provided)"
+)
+_RE_XREF_BROAD = re.compile(
+    r"(?i)(section|clause|article|paragraph|subsection)\s+[\d\w]"
+)
+_RE_TEMPORAL_BROAD = re.compile(
+    r"(?i)\b(day|month|year|week|quarter|annual|period|calendar|business"
+    r"|interest|maturity|date|closing|expiry|expiration|anniversary"
+    r"|termination|fiscal|semi-annual)\b"
+)
+# Common temporal numbers that appear in financial/legal text
+_TEMPORAL_ORDINALS = frozenset({
+    5, 7, 10, 12, 14, 15, 20, 21, 28, 30, 31,
+    45, 60, 90, 120, 180, 270, 360, 365,
+})
+
 
 # ── Classifier Implementations ──────────────────────────────────────
 
@@ -480,6 +499,344 @@ class D3ExhibitClassifier:
         )
 
 
+# ── Expanded Classifiers (higher priority = lower precedence) ──────
+
+
+class P3aProvisoBroadClassifier:
+    """Proviso pattern in context for alpha-level gaps at ANY ordinal.
+
+    Broader than the original P3a which required expected_ordinal >= 24.
+    """
+
+    rule_id = "P3a_proviso_broad"
+    priority = 105
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        if anomaly.get("level_type") != "alpha":
+            return None
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        if not _RE_PROVISO_BROAD.search(ctx):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P3a",
+            confidence=0.75,
+            rationale=f"Proviso pattern in context at ordinal "
+            f"{anomaly.get('expected_ordinal')}: '{ctx[:80]}...'",
+        )
+
+
+class P3cXrefBroadClassifier:
+    """Cross-reference in context — any level_type, no gap_size limit.
+
+    Broader than the original P3c which required gap_size <= 3.
+    """
+
+    rule_id = "P3c_xref_broad"
+    priority = 110
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        if not _RE_XREF_BROAD.search(ctx):
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P3c",
+            confidence=0.70,
+            rationale=f"Cross-reference in context ({anomaly.get('level_type')} "
+            f"level, gap_size={anomaly.get('gap_size')}): '{ctx[:80]}...'",
+        )
+
+
+class P3bTemporalBroadClassifier:
+    """Expanded temporal patterns for numeric gaps.
+
+    Matches broader temporal vocabulary and common temporal ordinals
+    (e.g. 30, 60, 90, 365) that the original P3b missed.
+    """
+
+    rule_id = "P3b_temporal_broad"
+    priority = 115
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        if anomaly.get("level_type") != "numeric":
+            return None
+        ctx = _ctx(anomaly)
+        expected = anomaly.get("expected_ordinal")
+
+        # Match if context has temporal language
+        if ctx and _RE_TEMPORAL_BROAD.search(ctx):
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P3b",
+                confidence=0.75,
+                rationale=f"Expanded temporal reference in context: "
+                f"'{ctx[:80]}...'",
+            )
+
+        # Match if expected_ordinal is a common temporal number
+        if expected is not None and expected in _TEMPORAL_ORDINALS:
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P3b",
+                confidence=0.70,
+                rationale=f"Numeric ordinal {expected} is a common temporal "
+                f"number (days/months/etc.)",
+            )
+
+        return None
+
+
+class P3eNumericRefClassifier:
+    """Numeric reference false positive — remaining numeric gaps.
+
+    Catches numeric labels in financial context (dollar amounts,
+    percentages, statutory references) with moderate gaps.
+    """
+
+    rule_id = "P3e_numeric_ref"
+    priority = 120
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        if anomaly.get("level_type") != "numeric":
+            return None
+        expected = anomaly.get("expected_ordinal")
+        gap_size = anomaly.get("gap_size") or 0
+        if expected is None or expected <= 3:
+            return None
+        if gap_size < 3:
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P3e",
+            confidence=0.55,
+            rationale=f"Numeric reference FP — ordinal {expected}, "
+            f"gap_size={gap_size} suggests financial/statutory number "
+            f"parsed as clause label",
+        )
+
+
+class P4InlineShortClassifier:
+    """Very short context text — likely inline text promoted to clause.
+
+    Context under 30 characters is too short to be a real clause body.
+    """
+
+    rule_id = "P4_inline_short"
+    priority = 125
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if len(ctx) >= 30:
+            return None
+        if not ctx:
+            # Empty context is also a signal, but less confident
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P4",
+                confidence=0.50,
+                rationale="Empty context_text — likely promoted inline text",
+            )
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P4",
+            confidence=0.60,
+            rationale=f"Very short context ({len(ctx)} chars) suggests "
+            f"promoted inline text: '{ctx}'",
+        )
+
+
+class P5RomanDepthClassifier:
+    """Roman numeral depth/disambiguation issues.
+
+    Roman numeral labels are ambiguous (i/v/x are also letters) and
+    the parser's rigid depth mapping creates systematic misparses.
+    """
+
+    rule_id = "P5_roman_depth"
+    priority = 130
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        if anomaly.get("level_type") != "roman":
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P5",
+            confidence=0.55,
+            rationale=f"Roman numeral disambiguation issue — "
+            f"gap_size={anomaly.get('gap_size')}, "
+            f"expected_ordinal={anomaly.get('expected_ordinal')}",
+        )
+
+
+class P5CapsDepthClassifier:
+    """Uppercase letter depth/disambiguation issues.
+
+    Uppercase letters used as clause labels can be confused with
+    article/section headings by the parser.
+    """
+
+    rule_id = "P5_caps_depth"
+    priority = 135
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        if anomaly.get("level_type") != "caps":
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P5",
+            confidence=0.55,
+            rationale=f"Uppercase letter disambiguation issue — "
+            f"gap_size={anomaly.get('gap_size')}, "
+            f"expected_ordinal={anomaly.get('expected_ordinal')}",
+        )
+
+
+class P5AlphaCatchallClassifier:
+    """Remaining alpha-level gaps — parser architecture issues.
+
+    These are genuine false clause boundaries created by the parser's
+    rigid depth-to-level mapping in running legal prose.
+    """
+
+    rule_id = "P5_alpha_catchall"
+    priority = 140
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        if anomaly.get("level_type") != "alpha":
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P5",
+            confidence=0.50,
+            rationale=f"Alpha-level parser architecture issue — "
+            f"false clause boundary in running prose "
+            f"(gap_size={anomaly.get('gap_size')}, "
+            f"expected_ordinal={anomaly.get('expected_ordinal')})",
+        )
+
+
+class P3eNumericCatchallClassifier:
+    """Remaining numeric gaps — catch-all for numeric level_type.
+
+    These are numeric labels in legal prose (statutory references,
+    enumerated lists, financial figures) that the parser mistakenly
+    treated as clause labels.
+    """
+
+    rule_id = "P3e_numeric_catchall"
+    priority = 145
+    metric_type = "clause_sibling_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        if anomaly.get("level_type") != "numeric":
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P3e",
+            confidence=0.50,
+            rationale=f"Numeric reference catch-all — ordinal "
+            f"{anomaly.get('expected_ordinal')}, "
+            f"gap_size={anomaly.get('gap_size')} parsed as clause label",
+        )
+
+
+class P6ArticleGapClassifier:
+    """Article numbering gap from missed heading detection.
+
+    Small gaps (gap_size <= 5) at low article numbers (expected <= 15)
+    indicate the parser failed to detect an article heading, not
+    multi-document conflation.
+    """
+
+    rule_id = "P6_article_gap"
+    priority = 110
+    metric_type = "article_numbering_gap"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        gap_size = anomaly.get("gap_size") or 0
+        expected = anomaly.get("expected_ordinal")
+        if gap_size > 5:
+            return None
+        if expected is not None and expected > 15:
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P6",
+            confidence=0.60,
+            rationale=f"Article detection gap — gap_size={gap_size}, "
+            f"expected_ordinal={expected} in normal article range",
+        )
+
+
+class L7MinimalArticleClassifier:
+    """Minimal-structure article — legitimate article with no subsections.
+
+    Short articles that genuinely have just a paragraph and no sections.
+    """
+
+    rule_id = "L7_minimal_article"
+    priority = 110
+    metric_type = "article_without_sections"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L7",
+            confidence=0.55,
+            rationale=f"Minimal-structure article (article_num="
+            f"{anomaly.get('article_num')}) — legitimate single-paragraph "
+            f"article with no subsections",
+        )
+
+
+class L2SingleParaBroadClassifier:
+    """Remaining sections without clauses — short operational sections.
+
+    Catch-all for section_without_clauses that weren't matched by
+    more specific classifiers.
+    """
+
+    rule_id = "L2_single_para_broad"
+    priority = 110
+    metric_type = "section_without_clauses"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L2",
+            confidence=0.50,
+            rationale=f"Short operational section without clause structure: "
+            f"'{_ctx(anomaly)[:60]}'",
+        )
+
+
 # ── Registry ─────────────────────────────────────────────────────────
 
 def get_classifiers(
@@ -493,6 +850,7 @@ def get_classifiers(
             that classifier will match nothing.
     """
     classifiers: list[AnomalyClassifier] = [
+        # ── Original classifiers (priorities 10-100) ──
         P3dPluralClassifier(),
         P3dPluralGapClassifier(),
         P3bTemporalClassifier(),
@@ -507,6 +865,19 @@ def get_classifiers(
         L3BoilerplateClassifier(),
         D2AmendmentClassifier(),
         D3ExhibitClassifier(),
+        # ── Expanded classifiers (priorities 105-140) ──
+        P3aProvisoBroadClassifier(),
+        P3cXrefBroadClassifier(),
+        P3bTemporalBroadClassifier(),
+        P3eNumericRefClassifier(),
+        P4InlineShortClassifier(),
+        P5RomanDepthClassifier(),
+        P5CapsDepthClassifier(),
+        P5AlphaCatchallClassifier(),
+        P3eNumericCatchallClassifier(),
+        P6ArticleGapClassifier(),
+        L7MinimalArticleClassifier(),
+        L2SingleParaBroadClassifier(),
     ]
     # Sort by priority (stable sort preserves declaration order for ties)
     classifiers.sort(key=lambda c: c.priority)
