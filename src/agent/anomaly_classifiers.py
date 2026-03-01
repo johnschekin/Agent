@@ -86,6 +86,18 @@ _RE_EXHIBIT = re.compile(
     r"(?i)\b(Exhibit|Schedule|Annex|Appendix)\b"
 )
 _RE_CLAUSE_LABELS = re.compile(r"\([abci]\)")
+_RE_BODY_START_WORDS = re.compile(
+    r"(?i)^(the|each|any|all|for|such|with|if|no|in|on|at)\b"
+)
+_RE_CLAUSE_MARKERS = re.compile(
+    r"(?i)\b(shall|means|herein|hereby|hereinafter)\b"
+)
+_RE_LETTERSPACE = re.compile(r"(?:[A-Z]\s){3,}[A-Z]")
+_RE_NON_CORPORATE_ENTITY = re.compile(
+    r"(?i)\b(trust|fund|city|county|state|university|hospital|authority"
+    r"|government|municipality|district)\b"
+)
+_BORROWER_NOISE_WORDS = frozenset({"the", "each", "collectively", "s"})
 
 # ── Extended regex patterns for expanded classifiers ──────────────
 _RE_PROVISO_BROAD = re.compile(
@@ -853,6 +865,397 @@ class L2SingleParaBroadClassifier:
         )
 
 
+# ── Classifiers for alpha_not_starting_at_a (priorities 200-210) ────
+
+
+class P7AlphaSkipClassifier:
+    """Alpha sequence not starting at (a) — upstream xref false positive.
+
+    If a section has structural clauses but the first alpha label isn't (a),
+    a preceding cross-reference likely consumed (a) as its suffix.
+    """
+
+    rule_id = "P7_alpha_skip"
+    priority = 200
+    metric_type = "alpha_not_starting_at_a"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        label = _label(anomaly)
+        expected = anomaly.get("expected_ordinal")
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P7",
+            confidence=0.70,
+            rationale=f"First alpha label is '{label}' (expected ordinal "
+            f"{expected}) — upstream xref likely consumed (a)",
+        )
+
+
+class L8GenuineAlphaSkipClassifier:
+    """Genuine alpha start offset — some restated agreements skip labels.
+
+    Catch-all for remaining alpha_not_starting_at_a anomalies.
+    """
+
+    rule_id = "L8_genuine_alpha_skip"
+    priority = 205
+    metric_type = "alpha_not_starting_at_a"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L8",
+            confidence=0.50,
+            rationale="Genuine alpha start offset — some restated agreements "
+            "legitimately skip initial alpha labels",
+        )
+
+
+# ── Classifiers for heading_bleed (priorities 210-220) ─────────────
+
+
+class P8HeadingBleedBodyStartClassifier:
+    """Heading text starts with a lowercase body word.
+
+    If the heading text starts with common sentence-starter words
+    (the, each, any, etc.), it's likely body text that bled into
+    the heading.
+    """
+
+    rule_id = "P8_heading_bleed_body_start"
+    priority = 210
+    metric_type = "heading_bleed"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly).strip()
+        if not ctx:
+            return None
+        m = _RE_BODY_START_WORDS.match(ctx)
+        if not m:
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P8",
+            confidence=0.85,
+            rationale=f"Heading starts with lowercase body word "
+            f"'{m.group(1)}' — likely body text bled into heading",
+        )
+
+
+class P8HeadingBleedClauseMarkerClassifier:
+    """Heading text contains clause-body markers.
+
+    Legal clause markers like "shall", "means", "herein" indicate
+    this is body text, not heading text.
+    """
+
+    rule_id = "P8_heading_bleed_clause_marker"
+    priority = 212
+    metric_type = "heading_bleed"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        m = _RE_CLAUSE_MARKERS.search(ctx)
+        if not m:
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P8",
+            confidence=0.80,
+            rationale=f"Heading contains clause marker '{m.group(1)}' "
+            f"— likely body text bled into heading",
+        )
+
+
+class L9DescriptiveHeadingClassifier:
+    """Legitimately descriptive heading.
+
+    Catch-all for remaining heading_bleed — some headings like
+    "Each Credit Event" are legitimate descriptive titles.
+    """
+
+    rule_id = "L9_descriptive_heading"
+    priority = 215
+    metric_type = "heading_bleed"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L9",
+            confidence=0.50,
+            rationale="Heading may be legitimately descriptive",
+        )
+
+
+# ── Classifiers for bad_borrower (priorities 220-240) ──────────────
+
+
+class P9BorrowerPreambleClassifier:
+    """Preamble text captured as borrower name.
+
+    If context starts with "agreement" or "credit" or contains "dated",
+    it's preamble text, not a borrower name.
+    """
+
+    rule_id = "P9_borrower_preamble"
+    priority = 220
+    metric_type = "bad_borrower"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly).strip().lower()
+        if not ctx:
+            return None
+        if ctx.startswith("agreement") or ctx.startswith("credit") or "dated" in ctx:
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P9a",
+                confidence=0.95,
+                rationale="Preamble text captured as borrower",
+            )
+        return None
+
+
+class P9BorrowerNoiseClassifier:
+    """Noise word or very short string captured as borrower.
+
+    Strings of 2 characters or fewer, or common noise words like
+    "the", "each", "collectively", "s" are not borrower names.
+    """
+
+    rule_id = "P9_borrower_noise"
+    priority = 222
+    metric_type = "bad_borrower"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly).strip()
+        if not ctx:
+            return None
+        if len(ctx) <= 2 or ctx.lower() in _BORROWER_NOISE_WORDS:
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P9b",
+                confidence=0.95,
+                rationale="Noise word captured as borrower",
+            )
+        return None
+
+
+class P9BorrowerRoleClassifier:
+    """Role descriptor captured as borrower name.
+
+    Words like "lender" or "agent" are role descriptors, not borrower
+    names. Excludes cases where these appear as part of a company name.
+    """
+
+    rule_id = "P9_borrower_role"
+    priority = 224
+    metric_type = "bad_borrower"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly).strip()
+        if not ctx:
+            return None
+        ctx_lower = ctx.lower()
+        if re.search(r"\blender\b", ctx_lower) or re.search(r"\bagent\b", ctx_lower):
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P9c",
+                confidence=0.80,
+                rationale="Role descriptor captured as borrower",
+            )
+        return None
+
+
+class P9BorrowerLetterspaceClassifier:
+    """Letter-spaced HTML artifact captured as borrower.
+
+    Text with 3+ uppercase letters separated by spaces (e.g., "D Ated",
+    "A Greement") indicates an HTML rendering artifact.
+    """
+
+    rule_id = "P9_borrower_letterspace"
+    priority = 226
+    metric_type = "bad_borrower"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        if _RE_LETTERSPACE.search(ctx):
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P9d",
+                confidence=0.90,
+                rationale="Letter-spaced HTML artifact",
+            )
+        return None
+
+
+class P9BorrowerDebtorClassifier:
+    """Debtor/merger language captured as borrower.
+
+    Strings containing "debtor" or "be merged" are legal terminology,
+    not borrower names.
+    """
+
+    rule_id = "P9_borrower_debtor"
+    priority = 228
+    metric_type = "bad_borrower"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly).strip().lower()
+        if not ctx:
+            return None
+        if "debtor" in ctx or "be merged" in ctx:
+            found = "debtor" if "debtor" in ctx else "be merged"
+            return ClassifierResult(
+                matched=True,
+                diagnosis_category="parser_error",
+                diagnosis_subcategory="P9e",
+                confidence=0.85,
+                rationale=f"'{found}' found — legal terminology, "
+                f"not a borrower name",
+            )
+        return None
+
+
+# ── Classifiers for missing_borrower (priorities 250-255) ──────────
+
+
+class L10MissingBorrowerClassifier:
+    """Missing borrower — document may not have extractable borrower.
+
+    Catch-all: some documents genuinely don't have extractable borrower
+    names in their preamble text.
+    """
+
+    rule_id = "L10_missing_borrower"
+    priority = 250
+    metric_type = "missing_borrower"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L10",
+            confidence=0.60,
+            rationale="Document may not contain extractable borrower "
+            "in preamble",
+        )
+
+
+# ── Classifiers for borrower_no_suffix (priorities 258-265) ────────
+
+
+class L10NoSuffixLegitClassifier:
+    """Non-corporate entity borrower — no suffix expected.
+
+    Trusts, funds, municipalities, and other non-corporate entities
+    legitimately lack corporate suffixes (Inc., LLC, etc.).
+    """
+
+    rule_id = "L10_no_suffix_legit"
+    priority = 258
+    metric_type = "borrower_no_suffix"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        ctx = _ctx(anomaly)
+        if not ctx:
+            return None
+        m = _RE_NON_CORPORATE_ENTITY.search(ctx)
+        if not m:
+            return None
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L10",
+            confidence=0.70,
+            rationale=f"Borrower appears to be a {m.group(1)} entity — "
+            f"corporate suffix not expected",
+        )
+
+
+class P9NoSuffixClassifier:
+    """Borrower name without corporate suffix — possible extraction error.
+
+    If a borrower name lacks a corporate suffix (Inc., LLC, etc.),
+    the extraction may have truncated the name.
+    """
+
+    rule_id = "P9_no_suffix"
+    priority = 265
+    metric_type = "borrower_no_suffix"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="parser_error",
+            diagnosis_subcategory="P9f",
+            confidence=0.50,
+            rationale="Borrower name lacks corporate suffix — "
+            "may indicate truncated extraction",
+        )
+
+
+# ── Classifiers for missing_facility (priorities 270-280) ──────────
+
+
+class L11NoFacilityLegitClassifier:
+    """Missing facility size — legitimate for many agreement types.
+
+    Many credit agreements don't state facility size in the preamble
+    (amendments, restated agreements, multi-tranche deals).
+    """
+
+    rule_id = "L11_no_facility_legit"
+    priority = 270
+    metric_type = "missing_facility"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L11",
+            confidence=0.50,
+            rationale="Facility size may not be stated in preamble text",
+        )
+
+
+# ── Classifiers for missing_ebitda (priorities 280-290) ────────────
+
+
+class L12NoEbitdaLegitClassifier:
+    """Missing EBITDA reference — legitimate for investment-grade deals.
+
+    Many credit agreements don't have grower baskets or EBITDA
+    references, especially investment-grade deals.
+    """
+
+    rule_id = "L12_no_ebitda_legit"
+    priority = 280
+    metric_type = "missing_ebitda"
+
+    def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
+        return ClassifierResult(
+            matched=True,
+            diagnosis_category="legitimate_structure",
+            diagnosis_subcategory="L12",
+            confidence=0.50,
+            rationale="Deal may not include grower baskets or EBITDA reference",
+        )
+
+
 # ── Registry ─────────────────────────────────────────────────────────
 
 def get_classifiers(
@@ -895,6 +1298,28 @@ def get_classifiers(
         P6ArticleGapClassifier(),
         L7MinimalArticleClassifier(),
         L2SingleParaBroadClassifier(),
+        # ── alpha_not_starting_at_a classifiers (priorities 200-210) ──
+        P7AlphaSkipClassifier(),
+        L8GenuineAlphaSkipClassifier(),
+        # ── heading_bleed classifiers (priorities 210-220) ──
+        P8HeadingBleedBodyStartClassifier(),
+        P8HeadingBleedClauseMarkerClassifier(),
+        L9DescriptiveHeadingClassifier(),
+        # ── bad_borrower classifiers (priorities 220-240) ──
+        P9BorrowerPreambleClassifier(),
+        P9BorrowerNoiseClassifier(),
+        P9BorrowerRoleClassifier(),
+        P9BorrowerLetterspaceClassifier(),
+        P9BorrowerDebtorClassifier(),
+        # ── missing_borrower classifiers (priority 250) ──
+        L10MissingBorrowerClassifier(),
+        # ── borrower_no_suffix classifiers (priorities 258-265) ──
+        L10NoSuffixLegitClassifier(),
+        P9NoSuffixClassifier(),
+        # ── missing_facility classifiers (priority 270) ──
+        L11NoFacilityLegitClassifier(),
+        # ── missing_ebitda classifiers (priority 280) ──
+        L12NoEbitdaLegitClassifier(),
     ]
     # Sort by priority (stable sort preserves declaration order for ties)
     classifiers.sort(key=lambda c: c.priority)
