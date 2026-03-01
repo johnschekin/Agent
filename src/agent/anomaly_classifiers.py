@@ -110,15 +110,23 @@ _TEMPORAL_ORDINALS = frozenset({
 # ── Classifier Implementations ──────────────────────────────────────
 
 class P3dPluralClassifier:
-    """Plural `(s)` marker parsed as clause label."""
+    """Plural `(s)` marker parsed as clause label.
+
+    Runs AFTER P3c (priority 35) so that xref-related `(s)` labels
+    (e.g. Section 9.01(s)) are correctly classified as P3c first.
+    """
 
     rule_id = "P3d_plural"
-    priority = 10
+    priority = 36
     metric_type = "clause_sibling_gap"
 
     def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
         label = _label(anomaly)
         if not _RE_PLURAL_S.search(label):
+            return None
+        # If context contains a cross-reference pattern, let P3c handle it
+        ctx = _ctx(anomaly)
+        if ctx and _RE_XREF_BROAD.search(ctx):
             return None
         return ClassifierResult(
             matched=True,
@@ -130,10 +138,14 @@ class P3dPluralClassifier:
 
 
 class P3dPluralGapClassifier:
-    """Gap caused by plural `(s)` — expected_ordinal == 19 (ordinal for 's')."""
+    """Gap caused by plural `(s)` — expected_ordinal == 19 (ordinal for 's').
+
+    Runs AFTER P3c (priority 35) so that xref-related gaps at ordinal 19
+    are correctly classified as P3c first.
+    """
 
     rule_id = "P3d_plural_gap"
-    priority = 15
+    priority = 37
     metric_type = "clause_sibling_gap"
 
     def classify(self, anomaly: dict[str, Any]) -> ClassifierResult | None:
@@ -147,6 +159,10 @@ class P3dPluralGapClassifier:
         # Additional signal: gap involving high ordinals suggests proviso context
         gap_size = anomaly.get("gap_size") or 0
         if gap_size < 1:
+            return None
+        # If context contains a cross-reference pattern, let P3c handle it
+        ctx = _ctx(anomaly)
+        if ctx and _RE_XREF_BROAD.search(ctx):
             return None
         return ClassifierResult(
             matched=True,
@@ -850,7 +866,8 @@ def get_classifiers(
             that classifier will match nothing.
     """
     classifiers: list[AnomalyClassifier] = [
-        # ── Original classifiers (priorities 10-100) ──
+        # ── Original classifiers (priorities 20-100) ──
+        # NOTE: P3d plural classifiers moved to priority 36-37 (after P3c at 35)
         P3dPluralClassifier(),
         P3dPluralGapClassifier(),
         P3bTemporalClassifier(),
