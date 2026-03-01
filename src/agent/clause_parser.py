@@ -1382,11 +1382,12 @@ def _compute_confidence(
     duplicate_ids = {
         n.id for n in nodes if re.search(r"_dup\d+$", n.id)
     }
-    preferred_depth1_duplicate_ids: set[str] = set()
-    if max_depth == 1 and duplicate_ids:
-        # In depth-1 mode, inline/xref mentions can claim an ID early,
-        # and a later anchored true clause gets `_dupN`. Preserve the
-        # best depth-1 alpha candidate for each duplicate family.
+    preferred_duplicate_ids: set[str] = set()
+    if duplicate_ids:
+        # When an xref mention claims an ID early, the later anchored
+        # true clause gets `_dupN`. Preserve the best candidate for
+        # each duplicate family so the genuine structural clause isn't
+        # hard-demoted to confidence=0.0.
         by_base: dict[str, list[_MutableNode]] = {}
         for n in nodes:
             base_id = re.sub(r"_dup\d+$", "", n.id)
@@ -1395,22 +1396,17 @@ def _compute_confidence(
         for group in by_base.values():
             if len(group) < 2:
                 continue
-            alpha_d1 = [
-                n for n in group
-                if n.depth == 1 and n.level_type == "alpha"
-            ]
-            if not alpha_d1:
-                continue
+            # Find the best candidate: anchored + non-xref preferred
             preferred = max(
-                alpha_d1,
+                group,
                 key=lambda n: (
                     1 if n.is_anchored else 0,
                     1 if not n.is_xref else 0,
-                    n.span_start,
+                    -n.span_start,  # earlier position as tiebreaker
                 ),
             )
             if preferred.is_anchored and not preferred.is_xref:
-                preferred_depth1_duplicate_ids.add(preferred.id)
+                preferred_duplicate_ids.add(preferred.id)
     # Detect root high-letter branches that are followed by low root-alpha
     # ordinals shortly afterward (a common inline-reference artifact).
     root_high_letter_with_low_reset_ids: set[str] = set()
@@ -1537,7 +1533,7 @@ def _compute_confidence(
                     is_structural = False
                     demotion_reason = "ghost_body"
 
-        if n.id in duplicate_ids and n.id not in preferred_depth1_duplicate_ids:
+        if n.id in duplicate_ids and n.id not in preferred_duplicate_ids:
             is_structural = False
             demotion_reason = "duplicate_id_collision"
             confidence = 0.0
@@ -1626,7 +1622,7 @@ def _compute_confidence(
     ):
         if (
             node.id in duplicate_lineage_ids
-            and node.id not in preferred_depth1_duplicate_ids
+            and node.id not in preferred_duplicate_ids
         ):
             results[idx] = (
                 node, a_ok, rl_ok, g_ok,
