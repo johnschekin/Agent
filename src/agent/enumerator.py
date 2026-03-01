@@ -4,10 +4,11 @@ Provides regex patterns, ordinal sequencing, roman numeral utilities,
 and anchor/validity constraint checking for the ClauseTree parser.
 
 Enumerator types:
-  alpha   — (a), (b), ..., (z), (aa), (bb), ...
-  roman   — (i), (ii), ..., (xx)
-  caps    — (A), (B), ..., (Z)
-  numeric — (1), (2), ..., (50)
+  alpha      — (a), (b), ..., (z), (aa), (bb), ...
+  roman      — (i), (ii), ..., (xx)
+  caps       — (A), (B), ..., (Z)
+  caps_roman — (I), (II), ..., (XX) — uppercase roman numerals
+  numeric    — (1), (2), ..., (50)
 
 Each type can appear in parenthesized form ``(x)`` or period-delimited ``x.``.
 The registry pattern allows future variants (bullets, hybrid) without modifying
@@ -65,6 +66,7 @@ def int_to_roman(n: int) -> str | None:
 LEVEL_ALPHA = "alpha"
 LEVEL_ROMAN = "roman"
 LEVEL_CAPS = "caps"
+LEVEL_CAPS_ROMAN = "caps_roman"
 LEVEL_NUMERIC = "numeric"
 LEVEL_ORDINAL_WORD = "ordinal_word"
 LEVEL_ROOT = "root"
@@ -74,6 +76,7 @@ CANONICAL_DEPTH: dict[str, int] = {
     LEVEL_ALPHA: 1,
     LEVEL_ROMAN: 2,
     LEVEL_CAPS: 3,
+    LEVEL_CAPS_ROMAN: 2,  # Same depth as lowercase roman — uppercase roman enumeration
     LEVEL_NUMERIC: 4,
     LEVEL_ORDINAL_WORD: 4,  # Same depth as numeric — sentence-level enumeration
 }
@@ -84,7 +87,7 @@ class EnumeratorMatch:
     """A single enumerator match found in text."""
     raw_label: str      # The raw text: "(a)", "(iv)", "(A)", "(1)"
     ordinal: int        # Sequential ordinal: a=1, b=2, ..., z=26, aa=27
-    level_type: str     # "alpha" | "roman" | "caps" | "numeric"
+    level_type: str     # "alpha" | "roman" | "caps" | "caps_roman" | "numeric"
     position: int       # Char offset in the text
     match_end: int      # Char offset of end of match
     is_anchored: bool   # True if at line start or after hard boundary
@@ -100,6 +103,7 @@ _ROMAN_PAREN_RE = re.compile(
     r"\(\s*((?:x{0,3})(?:ix|iv|v?i{0,3}))\s*\)",
 )
 _CAPS_PAREN_RE = re.compile(r"\(\s*([A-Z]{1,2})\s*\)")
+_CAPS_ROMAN_PAREN_RE = re.compile(r"\(\s*([IVX]+)\s*\)")
 _NUMERIC_PAREN_RE = re.compile(r"\(\s*(\d{1,2})\s*\)")
 
 # Temporal reinforcement guards — reject "thirty (30) days" false positives
@@ -177,6 +181,9 @@ def ordinal_for(level_type: str, label: str) -> int:
         return val if val is not None else -1
     elif level_type == LEVEL_CAPS:
         return _caps_ordinal(label)
+    elif level_type == LEVEL_CAPS_ROMAN:
+        val = roman_to_int(label.lower())
+        return val if val is not None else -1
     elif level_type == LEVEL_NUMERIC:
         return _numeric_ordinal(label)
     elif level_type == LEVEL_ORDINAL_WORD:
@@ -200,6 +207,9 @@ def next_ordinal_label(level_type: str, current_ordinal: int) -> str | None:
         if next_ord <= 26:
             return chr(ord("A") + next_ord - 1)
         return None
+    elif level_type == LEVEL_CAPS_ROMAN:
+        r = int_to_roman(next_ord)
+        return r.upper() if r else None
     elif level_type == LEVEL_NUMERIC:
         return str(next_ord)
     elif level_type == LEVEL_ORDINAL_WORD:
@@ -373,6 +383,20 @@ def scan_enumerators(
                 is_anchored=check_anchor(m.start(), text, line_starts),
             ))
 
+    # Caps Roman: (I), (II), ..., (XX) — uppercase roman numerals
+    for m in _CAPS_ROMAN_PAREN_RE.finditer(text):
+        label = m.group(1).upper()
+        val = roman_to_int(label.lower())
+        if val is not None:
+            matches.append(EnumeratorMatch(
+                raw_label=m.group(0),
+                ordinal=val,
+                level_type=LEVEL_CAPS_ROMAN,
+                position=m.start(),
+                match_end=m.end(),
+                is_anchored=check_anchor(m.start(), text, line_starts),
+            ))
+
     # Numeric: (1), (2), ..., (50)
     for m in _NUMERIC_PAREN_RE.finditer(text):
         num = int(m.group(1))
@@ -479,6 +503,18 @@ def scan_enumerators(
         matches = [
             m for m in matches
             if not (m.level_type == LEVEL_ALPHA and m.position in roman_positions)
+        ]
+
+        # Deduplicate caps/caps_roman: if both match at the same position,
+        # keep only caps. Labels like (I), (V), (X) are ambiguous between
+        # uppercase alpha and uppercase roman — default to caps for standalone.
+        # The parser's _build_tree() handles contextual disambiguation.
+        caps_roman_positions: set[int] = {
+            m.position for m in matches if m.level_type == LEVEL_CAPS_ROMAN
+        }
+        matches = [
+            m for m in matches
+            if not (m.level_type == LEVEL_CAPS_ROMAN and m.position in caps_roman_positions)
         ]
 
     # Sort by position, then by canonical depth (alpha < roman < caps < numeric)

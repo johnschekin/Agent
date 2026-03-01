@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from agent.enumerator import (
     CANONICAL_DEPTH,
+    LEVEL_CAPS_ROMAN,
     EnumeratorMatch,
     compute_indentation,
     compute_line_starts,
@@ -61,6 +62,11 @@ _HARD_DEMOTION_KEYWORDS = frozenset({
 
 # Labels whose inner text is ambiguous between alpha and roman
 _AMBIGUOUS_ROMAN = frozenset({"i", "v", "x", "l", "c", "d", "m"})
+
+# Labels whose inner text is ambiguous between caps and caps_roman
+# I, V, X are valid both as uppercase alpha (A=1..I=9, V=22, X=24)
+# and as uppercase roman numerals (I=1, V=5, X=10).
+_AMBIGUOUS_CAPS_ROMAN = frozenset({"I", "V", "X"})
 
 
 # ---------------------------------------------------------------------------
@@ -625,8 +631,110 @@ def _build_tree(
                     # Not ambiguous — keep alpha (e.g., "b", "e", "f")
                     chosen = alpha_em
 
+            elif "caps" in types_at_pos and "caps_roman" in types_at_pos:
+                # Caps vs caps_roman disambiguation — mirrors alpha/roman pattern
+                caps_em = next(o for o in overlapping if o.level_type == "caps")
+                caps_roman_em = next(o for o in overlapping if o.level_type == "caps_roman")
+                lk_inner_caps = _label_key(caps_em)  # Keep uppercase for caps
+
+                if len(lk_inner_caps) > 1 and lk_inner_caps.lower() in ROMAN_VALUES:
+                    # Multi-char roman (II, III, IV, VI, etc.) — always caps_roman.
+                    # These never represent sequential uppercase alpha in legal text.
+                    chosen = caps_roman_em
+                elif lk_inner_caps in _AMBIGUOUS_CAPS_ROMAN:
+                    # Single-char ambiguous (I, V, X) — use context
+                    caps_depth = CANONICAL_DEPTH.get("caps", 3)
+                    last_at_caps_depth = last_sibling_at_level.get(caps_depth)
+                    caps_roman_depth = CANONICAL_DEPTH.get("caps_roman", 2)
+                    last_at_caps_roman_depth = last_sibling_at_level.get(caps_roman_depth)
+
+                    # Rule 1: continues caps sequence at caps depth?
+                    #   e.g., last_sibling[3] == "H" and label == "I" -> caps
+                    if (last_at_caps_depth is not None
+                            and len(last_at_caps_depth) == 1
+                            and last_at_caps_depth.isupper()):
+                        expected_next = chr(ord(last_at_caps_depth) + 1)
+                        if lk_inner_caps == expected_next:
+                            chosen = caps_em
+                        else:
+                            # Not sequential caps — check caps_roman context
+                            if last_at_caps_roman_depth is not None:
+                                chosen = caps_roman_em
+                            else:
+                                # Use lookahead: check if next caps_roman successor exists
+                                cr_ord = ordinal_for("caps_roman", lk_inner_caps)
+                                cr_next = next_ordinal_label("caps_roman", cr_ord) if cr_ord > 0 else None
+                                caps_ord = ordinal_for("caps", lk_inner_caps)
+                                caps_next = next_ordinal_label("caps", caps_ord) if caps_ord > 0 else None
+                                saw_cr_successor = False
+                                saw_caps_successor = False
+                                current_pos = caps_em.position
+                                scanned = 0
+                                for candidate in enumerators:
+                                    if candidate.position <= current_pos:
+                                        continue
+                                    if candidate.position - current_pos > 5000:
+                                        break
+                                    scanned += 1
+                                    if scanned > 24:
+                                        break
+                                    ck = _label_key(candidate)
+                                    if cr_next and candidate.level_type == "caps_roman" and ck == cr_next:
+                                        saw_cr_successor = True
+                                    if caps_next and candidate.level_type == "caps" and ck == caps_next:
+                                        saw_caps_successor = True
+                                    if saw_cr_successor and saw_caps_successor:
+                                        break
+                                if saw_cr_successor and not saw_caps_successor:
+                                    chosen = caps_roman_em
+                                elif saw_caps_successor and not saw_cr_successor:
+                                    chosen = caps_em
+                                else:
+                                    # Default: caps_roman (uppercase roman is more common
+                                    # than mid-alphabet caps enumeration starting at I/V/X)
+                                    chosen = caps_roman_em
+                    else:
+                        # Rule 2: active caps_roman run at caps_roman depth?
+                        if last_at_caps_roman_depth is not None:
+                            chosen = caps_roman_em
+                        else:
+                            # Use lookahead
+                            cr_ord = ordinal_for("caps_roman", lk_inner_caps)
+                            cr_next = next_ordinal_label("caps_roman", cr_ord) if cr_ord > 0 else None
+                            caps_ord = ordinal_for("caps", lk_inner_caps)
+                            caps_next = next_ordinal_label("caps", caps_ord) if caps_ord > 0 else None
+                            saw_cr_successor = False
+                            saw_caps_successor = False
+                            current_pos = caps_em.position
+                            scanned = 0
+                            for candidate in enumerators:
+                                if candidate.position <= current_pos:
+                                    continue
+                                if candidate.position - current_pos > 5000:
+                                    break
+                                scanned += 1
+                                if scanned > 24:
+                                    break
+                                ck = _label_key(candidate)
+                                if cr_next and candidate.level_type == "caps_roman" and ck == cr_next:
+                                    saw_cr_successor = True
+                                if caps_next and candidate.level_type == "caps" and ck == caps_next:
+                                    saw_caps_successor = True
+                                if saw_cr_successor and saw_caps_successor:
+                                    break
+                            if saw_cr_successor and not saw_caps_successor:
+                                chosen = caps_roman_em
+                            elif saw_caps_successor and not saw_cr_successor:
+                                chosen = caps_em
+                            else:
+                                # Default: caps_roman
+                                chosen = caps_roman_em
+                else:
+                    # Not ambiguous — keep caps (e.g., "B", "C", "E", "F")
+                    chosen = caps_em
+
             else:
-                # No alpha/roman conflict — pick first by depth order
+                # No alpha/roman or caps/caps_roman conflict — pick first by depth order
                 overlapping_sorted = sorted(
                     overlapping,
                     key=lambda o: CANONICAL_DEPTH.get(o.level_type, 99),

@@ -1232,3 +1232,150 @@ class TestProvisoContextDetection:
         # fire for anchored, non-proviso text.
         found = [lbl for lbl in ("x", "y", "z") if lbl in by_label]
         assert len(found) > 0, "Should find at least some high-letter nodes"
+
+
+# ===========================================================================
+# Caps vs Caps Roman disambiguation
+# ===========================================================================
+
+
+class TestCapsRomanDisambiguation:
+    """Tests for distinguishing uppercase roman (I)/(II) from caps (A)/(B)."""
+
+    def test_sequential_caps_roman_parsed_as_caps_roman(self) -> None:
+        """Sequential (I), (II), (III) should be parsed as caps_roman at depth 2."""
+        text = (
+            "(a) General Basket. The Borrower may incur:\n"
+            "(I) secured Indebtedness;\n"
+            "(II) unsecured Indebtedness;\n"
+            "(III) subordinated Indebtedness;\n"
+        )
+        nodes = parse_clauses(text)
+        # Find nodes with labels I, II, III
+        roman_nodes = [
+            n for n in nodes
+            if n.label.strip().strip("()").strip() in ("I", "II", "III")
+        ]
+        assert len(roman_nodes) >= 3, f"Expected 3 caps roman nodes, got {[n.label for n in roman_nodes]}"
+        for n in roman_nodes:
+            assert n.level_type == "caps_roman", (
+                f"Node {n.label} should be caps_roman, got {n.level_type}"
+            )
+            assert n.depth == 2, (
+                f"Node {n.label} should have depth 2, got {n.depth}"
+            )
+
+    def test_sequential_caps_remain_caps(self) -> None:
+        """Sequential (A), (B), (C) should remain as caps at depth 3."""
+        text = (
+            "(a) General Basket:\n"
+            "(i) first roman;\n"
+            "(A) first caps;\n"
+            "(B) second caps;\n"
+            "(C) third caps;\n"
+        )
+        nodes = parse_clauses(text)
+        caps_nodes = [
+            n for n in nodes
+            if n.label.strip().strip("()").strip() in ("A", "B", "C")
+        ]
+        assert len(caps_nodes) >= 3, f"Expected 3 caps nodes, got {[n.label for n in caps_nodes]}"
+        for n in caps_nodes:
+            assert n.level_type == "caps", (
+                f"Node {n.label} should be caps, got {n.level_type}"
+            )
+            assert n.depth == 3, (
+                f"Node {n.label} should have depth 3, got {n.depth}"
+            )
+
+    def test_multi_char_roman_always_caps_roman(self) -> None:
+        """Multi-char labels like (II), (III), (IV) are always caps_roman."""
+        text = (
+            "(a) Parent clause:\n"
+            "(II) second item;\n"
+            "(III) third item;\n"
+            "(IV) fourth item;\n"
+        )
+        nodes = parse_clauses(text)
+        for label in ("II", "III", "IV"):
+            node = next(
+                (n for n in nodes if n.label.strip().strip("()").strip() == label),
+                None,
+            )
+            assert node is not None, f"Node ({label}) not found"
+            assert node.level_type == "caps_roman", (
+                f"Node ({label}) should be caps_roman, got {node.level_type}"
+            )
+
+    def test_I_after_H_is_caps(self) -> None:
+        """(I) after sequential (A)..(H) should be caps, not caps_roman."""
+        text = (
+            "(A) first.\n(B) second.\n(C) third.\n(D) fourth.\n"
+            "(E) fifth.\n(F) sixth.\n(G) seventh.\n(H) eighth.\n"
+            "(I) ninth as caps.\n(J) tenth as caps.\n"
+        )
+        nodes = parse_clauses(text)
+        node_i = next(
+            (n for n in nodes if n.label.strip().strip("()").strip() == "I"),
+            None,
+        )
+        assert node_i is not None
+        assert node_i.level_type == "caps", (
+            f"(I) after (A)-(H) should be caps, got {node_i.level_type}"
+        )
+        assert node_i.depth == 3
+
+    def test_I_with_II_following_is_caps_roman(self) -> None:
+        """(I) followed by (II) should be caps_roman."""
+        text = (
+            "(a) Parent clause:\n"
+            "(I) first roman;\n"
+            "(II) second roman;\n"
+        )
+        nodes = parse_clauses(text)
+        node_i = next(
+            (n for n in nodes if n.label.strip().strip("()").strip() == "I"),
+            None,
+        )
+        assert node_i is not None
+        assert node_i.level_type == "caps_roman", (
+            f"(I) with (II) following should be caps_roman, got {node_i.level_type}"
+        )
+        assert node_i.depth == 2
+
+    def test_V_in_caps_roman_run(self) -> None:
+        """(V) in a (IV)(V)(VI) run should be caps_roman."""
+        text = (
+            "(a) Parent clause:\n"
+            "(IV) fourth item;\n"
+            "(V) fifth item;\n"
+            "(VI) sixth item;\n"
+        )
+        nodes = parse_clauses(text)
+        node_v = next(
+            (n for n in nodes if n.label.strip().strip("()").strip() == "V"),
+            None,
+        )
+        assert node_v is not None
+        assert node_v.level_type == "caps_roman", (
+            f"(V) in roman run should be caps_roman, got {node_v.level_type}"
+        )
+
+    def test_non_roman_caps_unaffected(self) -> None:
+        """Labels like (B), (E), (F) that are NOT valid roman should stay caps."""
+        text = (
+            "(a) Parent:\n"
+            "(B) first;\n"
+            "(E) second;\n"
+            "(F) third;\n"
+        )
+        nodes = parse_clauses(text)
+        for label in ("B", "E", "F"):
+            node = next(
+                (n for n in nodes if n.label.strip().strip("()").strip() == label),
+                None,
+            )
+            if node:
+                assert node.level_type == "caps", (
+                    f"({label}) should be caps, got {node.level_type}"
+                )

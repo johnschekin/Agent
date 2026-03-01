@@ -5,6 +5,7 @@ from agent.enumerator import (
     CANONICAL_DEPTH,
     LEVEL_ALPHA,
     LEVEL_CAPS,
+    LEVEL_CAPS_ROMAN,
     LEVEL_NUMERIC,
     LEVEL_ROMAN,
     LEVEL_ROOT,
@@ -353,3 +354,76 @@ class TestTemporalNumericRejection:
             matches = scan_enumerators(text)
             numeric = [m for m in matches if m.level_type == LEVEL_NUMERIC]
             assert numeric == [], f"Expected no numeric match for temporal '{text}' ({desc}), got {numeric}"
+
+
+# ── Caps Roman (uppercase roman numerals) ─────────────────────────
+
+
+class TestCapsRoman:
+    """Tests for the caps_roman level type — uppercase roman numerals (I), (II), (III)."""
+
+    def test_level_constant(self) -> None:
+        assert LEVEL_CAPS_ROMAN == "caps_roman"
+
+    def test_canonical_depth(self) -> None:
+        """caps_roman should have depth 2, same as lowercase roman."""
+        assert CANONICAL_DEPTH[LEVEL_CAPS_ROMAN] == 2
+
+    def test_ordinal_for_caps_roman(self) -> None:
+        """ordinal_for should handle caps_roman labels."""
+        assert ordinal_for(LEVEL_CAPS_ROMAN, "I") == 1
+        assert ordinal_for(LEVEL_CAPS_ROMAN, "II") == 2
+        assert ordinal_for(LEVEL_CAPS_ROMAN, "III") == 3
+        assert ordinal_for(LEVEL_CAPS_ROMAN, "IV") == 4
+        assert ordinal_for(LEVEL_CAPS_ROMAN, "V") == 5
+        assert ordinal_for(LEVEL_CAPS_ROMAN, "X") == 10
+        assert ordinal_for(LEVEL_CAPS_ROMAN, "XX") == 20
+
+    def test_next_ordinal_label_caps_roman(self) -> None:
+        """next_ordinal_label should return uppercase roman successor."""
+        assert next_ordinal_label(LEVEL_CAPS_ROMAN, 1) == "II"
+        assert next_ordinal_label(LEVEL_CAPS_ROMAN, 3) == "IV"
+        assert next_ordinal_label(LEVEL_CAPS_ROMAN, 9) == "X"
+
+    def test_scan_returns_caps_roman_with_dedup_false(self) -> None:
+        """With deduplicate=False, scan should return BOTH caps and caps_roman for (I), (II)."""
+        text = "(I) First item\n(II) Second item\n(III) Third item"
+        matches = scan_enumerators(text, deduplicate_alpha_roman=False)
+        caps_roman = [m for m in matches if m.level_type == LEVEL_CAPS_ROMAN]
+        caps = [m for m in matches if m.level_type == LEVEL_CAPS]
+        # (I) matches both caps (ordinal=9) and caps_roman (ordinal=1)
+        # (II) matches caps (ordinal for "II" if valid) and caps_roman (ordinal=2)
+        assert len(caps_roman) == 3, f"Expected 3 caps_roman matches, got {caps_roman}"
+        assert caps_roman[0].ordinal == 1  # I
+        assert caps_roman[1].ordinal == 2  # II
+        assert caps_roman[2].ordinal == 3  # III
+        # At least (I) should also appear as caps
+        i_as_caps = [m for m in caps if m.position == caps_roman[0].position]
+        assert len(i_as_caps) >= 1, "Expected (I) to also match as caps"
+
+    def test_scan_dedup_true_removes_caps_roman(self) -> None:
+        """With deduplicate=True (default), caps_roman should be removed."""
+        text = "(I) First item\n(II) Second item\n(III) Third item"
+        matches = scan_enumerators(text, deduplicate_alpha_roman=True)
+        caps_roman = [m for m in matches if m.level_type == LEVEL_CAPS_ROMAN]
+        assert caps_roman == [], f"Expected no caps_roman with dedup=True, got {caps_roman}"
+
+    def test_non_roman_caps_no_caps_roman_match(self) -> None:
+        """(B), (C), (E) etc. should NOT produce caps_roman matches."""
+        text = "(A) First\n(B) Second\n(C) Third"
+        matches = scan_enumerators(text, deduplicate_alpha_roman=False)
+        # (A) is not a valid roman numeral combo of I/V/X
+        caps_roman = [m for m in matches if m.level_type == LEVEL_CAPS_ROMAN]
+        assert caps_roman == [], f"Expected no caps_roman for A/B/C, got {caps_roman}"
+
+    def test_caps_roman_ordinals_correct(self) -> None:
+        """Verify ordinal values for various caps_roman patterns."""
+        text = "(I) a\n(IV) b\n(V) c\n(IX) d\n(X) e"
+        matches = scan_enumerators(text, deduplicate_alpha_roman=False)
+        caps_roman = [m for m in matches if m.level_type == LEVEL_CAPS_ROMAN]
+        ordinals = {m.ordinal for m in caps_roman}
+        assert 1 in ordinals   # I
+        assert 4 in ordinals   # IV
+        assert 5 in ordinals   # V
+        assert 9 in ordinals   # IX
+        assert 10 in ordinals  # X
