@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Enumerate every structural anomaly from corpus.duckdb into the anomaly ledger.
 
-For each of the 15 metrics (clause_sibling_gap, section_without_clauses,
+For each of the 16 metrics (clause_sibling_gap, section_without_clauses,
 article_numbering_gap, article_without_sections, alpha_not_starting_at_a,
 heading_bleed, bad_borrower, missing_borrower, borrower_no_suffix,
 missing_facility, missing_ebitda, bad_admin_agent, missing_admin_agent,
-missing_borrower_counsel, missing_agent_counsel), generates one row per
-anomaly instance with a stable fingerprint for cross-rebuild reconciliation.
+missing_borrower_counsel, missing_agent_counsel, xref_target_missing),
+generates one row per anomaly instance with a stable fingerprint for
+cross-rebuild reconciliation.
 
 Modes:
   --enumerate  (default) Fresh population — enumerate all anomalies, insert into ledger
@@ -26,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -224,12 +226,6 @@ def _enumerate_clause_sibling_gaps(
                 _flush_group(prev_key, group)
             prev_key = key
             group = []
-
-        # Skip (x), (y), (z) for alpha — proviso markers
-        if level_type == "alpha":
-            raw = label.strip().replace("(", "").replace(")", "").lower()
-            if raw in ("x", "y", "z"):
-                continue
 
         ordinal = _label_ordinal(label, level_type)
         if ordinal is not None:
@@ -886,6 +882,144 @@ def _enumerate_missing_agent_counsel(
     return anomalies
 
 
+def _enumerate_xref_target_missing(
+    corpus: duckdb.DuckDBPyConnection,
+) -> list[AnomalyRow]:
+    """Enumerate cross-references to sub-section targets that don't exist as parsed clauses.
+
+    Scans section_text for patterns like:
+      - Section 6.04(a)       → target section 6.04, target label (a)
+      - Section 4.02(c)(ii)   → target section 4.02, target label (c)
+      - Sections 8.01(a)      → same pattern
+      - SECTION 2.14(b)       → uppercase variant
+      - § 3.05(d)             → section symbol
+      - Sec. 7.01(e)          → abbreviation
+
+    For each match, checks whether the referenced sub-clause (the first
+    parenthesized letter) exists as a structural alpha clause at depth=1
+    in the target section.  If not, emits one anomaly per missing target.
+    """
+    print("  Enumerating xref_target_missing anomalies...", file=sys.stderr)
+
+    if not _table_exists(corpus, "section_text"):
+        print("    section_text table not found — skipping", file=sys.stderr)
+        return []
+
+    # ── 1. Build lookup of existing structural alpha clauses (depth=1) ───
+    #    Key: (doc_id, section_number, normalized_letter)
+    #    normalized_letter is lowercase single char, e.g. 'a', 'b', 'c'
+    clause_rows = corpus.execute("""
+        SELECT doc_id, section_number, label
+        FROM clauses
+        WHERE is_structural = true
+          AND level_type = 'alpha'
+          AND depth = 1
+    """).fetchall()
+
+    existing_targets: set[tuple[str, str, str]] = set()
+    for doc_id, section_number, label in clause_rows:
+        # Normalize label: strip parens, spaces, dots → lowercase single char
+        normalized = label.strip().replace("(", "").replace(")", "").replace(" ", "").replace(".", "").lower()
+        if len(normalized) == 1 and normalized.isalpha():
+            existing_targets.add((doc_id, section_number, normalized))
+
+    print(f"    Built lookup with {len(existing_targets):,} existing (doc, section, letter) targets", file=sys.stderr)
+
+    # ── 2. Build set of known sections per doc ───────────────────────────
+    #    So we only flag missing sub-clauses when the *section* itself exists.
+    section_rows = corpus.execute("""
+        SELECT doc_id, section_number FROM sections
+    """).fetchall()
+    known_sections: set[tuple[str, str]] = {(r[0], r[1]) for r in section_rows}
+    print(f"    {len(known_sections):,} known sections", file=sys.stderr)
+
+    # ── 3. Scan section_text for xref patterns ───────────────────────────
+    #    Regex captures:
+    #      group 1: section number  (e.g. "6.04")
+    #      group 2: first paren letter (e.g. "(a)")
+    xref_re = re.compile(
+        r'(?:Sections?|SECTIONS?|§|Sec\.)\s*'   # keyword
+        r'(\d{1,3}\.\d{1,3})'                    # section number X.YY
+        r'\s*'
+        r'\(\s*([a-z])\s*\)',                     # first sub-clause letter
+        re.IGNORECASE,
+    )
+
+    text_rows = corpus.execute("""
+        SELECT doc_id, section_number, text
+        FROM section_text
+        WHERE text IS NOT NULL
+    """).fetchall()
+
+    print(f"    Scanning {len(text_rows):,} section_text rows for xref patterns...", file=sys.stderr)
+
+    # Deduplicate by fingerprint: (doc_id, source_section, target_section, target_letter)
+    seen: dict[str, AnomalyRow] = {}
+    total_xrefs_found = 0
+
+    for doc_id, source_section, text in text_rows:
+        matches = xref_re.findall(text)
+        if not matches:
+            continue
+
+        for target_sec_num, target_letter_raw in matches:
+            total_xrefs_found += 1
+            target_letter = target_letter_raw.lower()
+
+            # Skip self-references where the target section doesn't exist at all
+            # (that's a different kind of problem — not what this metric measures)
+            if (doc_id, target_sec_num) not in known_sections:
+                continue
+
+            # Check if the sub-clause target exists
+            if (doc_id, target_sec_num, target_letter) in existing_targets:
+                continue  # Target exists — no anomaly
+
+            # ── Emit anomaly ─────────────────────────────────────────
+            fp = f"{doc_id}::{source_section}::{target_sec_num}::({target_letter})"
+            if fp in seen:
+                continue  # Already recorded
+
+            # Find a snippet around the match for context
+            match_obj = re.search(
+                re.escape(f"{target_sec_num}") + r'\s*\(\s*' + re.escape(target_letter) + r'\s*\)',
+                text,
+            )
+            snippet = None
+            if match_obj:
+                start = max(0, match_obj.start() - 30)
+                end = min(len(text), match_obj.end() + 30)
+                snippet = text[start:end].strip()
+
+            seen[fp] = {
+                "anomaly_id": _anomaly_id("xref_target_missing", fp),
+                "fingerprint": fp,
+                "metric_type": "xref_target_missing",
+                "doc_id": doc_id,
+                "section_number": source_section,
+                "clause_id": None,
+                "article_num": None,
+                "parent_id": None,
+                "level_type": None,
+                "gap_size": None,
+                "expected_ordinal": None,
+                "actual_ordinal": None,
+                "label": f"({target_letter})",
+                "context_text": _truncate(
+                    f"Ref to Section {target_sec_num}({target_letter}) — "
+                    f"{'...' + snippet + '...' if snippet else 'no snippet'}"
+                ),
+            }
+
+    anomalies = list(seen.values())
+    print(
+        f"    Found {total_xrefs_found:,} total xrefs, "
+        f"{len(anomalies):,} xref_target_missing anomalies",
+        file=sys.stderr,
+    )
+    return anomalies
+
+
 def _enumerate_all_anomalies(
     corpus: duckdb.DuckDBPyConnection,
 ) -> list[AnomalyRow]:
@@ -906,6 +1040,7 @@ def _enumerate_all_anomalies(
     all_anomalies.extend(_enumerate_missing_admin_agent(corpus))
     all_anomalies.extend(_enumerate_missing_borrower_counsel(corpus))
     all_anomalies.extend(_enumerate_missing_agent_counsel(corpus))
+    all_anomalies.extend(_enumerate_xref_target_missing(corpus))
     return all_anomalies
 
 
@@ -990,6 +1125,7 @@ METRIC_TYPES = [
     "missing_admin_agent",
     "missing_borrower_counsel",
     "missing_agent_counsel",
+    "xref_target_missing",
 ]
 
 

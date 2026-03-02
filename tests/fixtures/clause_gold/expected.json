@@ -136,7 +136,7 @@
         "level_type": "roman",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.5525,
+        "parse_confidence": 0.65,
         "demotion_reason": ""
       },
       {
@@ -147,7 +147,7 @@
         "level_type": "caps",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.5525,
+        "parse_confidence": 0.65,
         "demotion_reason": ""
       },
       {
@@ -158,7 +158,7 @@
         "level_type": "numeric",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.5525,
+        "parse_confidence": 0.65,
         "demotion_reason": ""
       },
       {
@@ -191,7 +191,7 @@
         "level_type": "roman",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.5525,
+        "parse_confidence": 0.65,
         "demotion_reason": ""
       },
       {
@@ -202,7 +202,7 @@
         "level_type": "caps",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.5525,
+        "parse_confidence": 0.65,
         "demotion_reason": ""
       },
       {
@@ -213,7 +213,7 @@
         "level_type": "numeric",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.5525,
+        "parse_confidence": 0.65,
         "demotion_reason": ""
       },
       {
@@ -261,9 +261,9 @@
         "depth": 1,
         "level_type": "alpha",
         "xref_suspected": false,
-        "is_structural_candidate": false,
-        "parse_confidence": 0.0,
-        "demotion_reason": "duplicate_id_collision"
+        "is_structural_candidate": true,
+        "parse_confidence": 0.95,
+        "demotion_reason": ""
       },
       {
         "id": "b",
@@ -299,9 +299,9 @@
         "depth": 2,
         "level_type": "roman",
         "xref_suspected": false,
-        "is_structural_candidate": true,
-        "parse_confidence": 0.65,
-        "demotion_reason": ""
+        "is_structural_candidate": false,
+        "parse_confidence": 0.45,
+        "demotion_reason": "not_anchored"
       },
       {
         "id": "a.ii",
@@ -310,30 +310,30 @@
         "depth": 2,
         "level_type": "roman",
         "xref_suspected": false,
-        "is_structural_candidate": true,
-        "parse_confidence": 0.65,
-        "demotion_reason": ""
+        "is_structural_candidate": false,
+        "parse_confidence": 0.45,
+        "demotion_reason": "not_anchored"
       },
       {
-        "id": "a.ii.I",
+        "id": "a.I",
         "label": "(I)",
-        "parent_id": "a.ii",
-        "depth": 3,
-        "level_type": "caps",
-        "xref_suspected": true,
+        "parent_id": "a",
+        "depth": 2,
+        "level_type": "caps_roman",
+        "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.6,
+        "parse_confidence": 0.95,
         "demotion_reason": ""
       },
       {
-        "id": "a.ii.II",
+        "id": "a.II",
         "label": "(II)",
-        "parent_id": "a.ii",
-        "depth": 3,
-        "level_type": "caps",
-        "xref_suspected": true,
+        "parent_id": "a",
+        "depth": 2,
+        "level_type": "caps_roman",
+        "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.6,
+        "parse_confidence": 0.95,
         "demotion_reason": ""
       },
       {
@@ -353,10 +353,10 @@
         "parent_id": "b",
         "depth": 1,
         "level_type": "alpha",
-        "xref_suspected": false,
-        "is_structural_candidate": true,
-        "parse_confidence": 0.5525,
-        "demotion_reason": ""
+        "xref_suspected": true,
+        "is_structural_candidate": false,
+        "parse_confidence": 0.1575,
+        "demotion_reason": "singleton"
       },
       {
         "id": "a.y",
@@ -364,9 +364,9 @@
         "parent_id": "a",
         "depth": 1,
         "level_type": "alpha",
-        "xref_suspected": false,
+        "xref_suspected": true,
         "is_structural_candidate": false,
-        "parse_confidence": 0.2975,
+        "parse_confidence": 0.07,
         "demotion_reason": "singleton"
       },
       {
@@ -376,9 +376,9 @@
         "depth": 1,
         "level_type": "alpha",
         "xref_suspected": false,
-        "is_structural_candidate": false,
-        "parse_confidence": 0.0,
-        "demotion_reason": "duplicate_id_collision"
+        "is_structural_candidate": true,
+        "parse_confidence": 0.95,
+        "demotion_reason": ""
       },
       {
         "id": "c",
@@ -415,7 +415,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -426,7 +426,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -437,7 +437,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -448,7 +448,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -459,7 +459,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -470,7 +470,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -481,7 +481,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -492,7 +492,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -503,7 +503,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -514,7 +514,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -525,7 +525,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -536,7 +536,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -547,7 +547,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -558,7 +558,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -569,7 +569,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -580,7 +580,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -591,7 +591,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -602,7 +602,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -613,7 +613,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -624,7 +624,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -635,7 +635,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.8,
         "demotion_reason": ""
       },
       {
@@ -644,9 +644,9 @@
         "parent_id": "",
         "depth": 1,
         "level_type": "alpha",
-        "xref_suspected": false,
+        "xref_suspected": true,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.65,
         "demotion_reason": ""
       },
       {
@@ -655,9 +655,9 @@
         "parent_id": "",
         "depth": 1,
         "level_type": "alpha",
-        "xref_suspected": false,
+        "xref_suspected": true,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.65,
         "demotion_reason": ""
       },
       {
@@ -666,9 +666,9 @@
         "parent_id": "",
         "depth": 1,
         "level_type": "alpha",
-        "xref_suspected": false,
+        "xref_suspected": true,
         "is_structural_candidate": true,
-        "parse_confidence": 0.95,
+        "parse_confidence": 0.65,
         "demotion_reason": ""
       }
     ]
@@ -682,10 +682,10 @@
         "parent_id": "",
         "depth": 2,
         "level_type": "roman",
-        "xref_suspected": false,
-        "is_structural_candidate": true,
-        "parse_confidence": 0.5525,
-        "demotion_reason": ""
+        "xref_suspected": true,
+        "is_structural_candidate": false,
+        "parse_confidence": 0.45,
+        "demotion_reason": "singleton"
       },
       {
         "id": "g",
@@ -694,9 +694,9 @@
         "depth": 1,
         "level_type": "alpha",
         "xref_suspected": true,
-        "is_structural_candidate": true,
-        "parse_confidence": 0.5,
-        "demotion_reason": ""
+        "is_structural_candidate": false,
+        "parse_confidence": 0.35,
+        "demotion_reason": "not_anchored; cross_reference"
       },
       {
         "id": "g.x",
@@ -704,9 +704,9 @@
         "parent_id": "g",
         "depth": 1,
         "level_type": "alpha",
-        "xref_suspected": false,
+        "xref_suspected": true,
         "is_structural_candidate": false,
-        "parse_confidence": 0.2975,
+        "parse_confidence": 0.07,
         "demotion_reason": "singleton"
       },
       {
@@ -716,9 +716,9 @@
         "depth": 1,
         "level_type": "alpha",
         "xref_suspected": true,
-        "is_structural_candidate": true,
-        "parse_confidence": 0.5,
-        "demotion_reason": ""
+        "is_structural_candidate": false,
+        "parse_confidence": 0.3,
+        "demotion_reason": "not_anchored; cross_reference"
       },
       {
         "id": "f",
@@ -726,10 +726,10 @@
         "parent_id": "",
         "depth": 1,
         "level_type": "alpha",
-        "xref_suspected": false,
-        "is_structural_candidate": true,
-        "parse_confidence": 0.65,
-        "demotion_reason": ""
+        "xref_suspected": true,
+        "is_structural_candidate": false,
+        "parse_confidence": 0.3,
+        "demotion_reason": "not_anchored; cross_reference"
       },
       {
         "id": "g_dup2",
@@ -737,10 +737,10 @@
         "parent_id": "",
         "depth": 1,
         "level_type": "alpha",
-        "xref_suspected": false,
+        "xref_suspected": true,
         "is_structural_candidate": false,
-        "parse_confidence": 0.0,
-        "demotion_reason": "duplicate_id_collision"
+        "parse_confidence": 0.45,
+        "demotion_reason": "not_anchored; cross_reference"
       },
       {
         "id": "g_dup2.y",
@@ -748,32 +748,32 @@
         "parent_id": "g_dup2",
         "depth": 1,
         "level_type": "alpha",
-        "xref_suspected": false,
+        "xref_suspected": true,
         "is_structural_candidate": false,
-        "parse_confidence": 0.0,
-        "demotion_reason": "duplicate_lineage_descendant"
+        "parse_confidence": 0.07,
+        "demotion_reason": "singleton"
       },
       {
         "id": "g_dup2.y.1",
         "label": "(1)",
         "parent_id": "g_dup2.y",
-        "depth": 4,
+        "depth": 2,
         "level_type": "numeric",
-        "xref_suspected": false,
+        "xref_suspected": true,
         "is_structural_candidate": false,
-        "parse_confidence": 0.0,
-        "demotion_reason": "duplicate_lineage_descendant"
+        "parse_confidence": 0.2,
+        "demotion_reason": "singleton"
       },
       {
-        "id": "g_dup2.y.2",
+        "id": "g_dup2.y.1.2",
         "label": "(2)",
-        "parent_id": "g_dup2.y",
-        "depth": 4,
+        "parent_id": "g_dup2.y.1",
+        "depth": 3,
         "level_type": "numeric",
-        "xref_suspected": false,
+        "xref_suspected": true,
         "is_structural_candidate": false,
-        "parse_confidence": 0.0,
-        "demotion_reason": "duplicate_lineage_descendant"
+        "parse_confidence": 0.2,
+        "demotion_reason": "singleton"
       }
     ]
   },
@@ -788,7 +788,7 @@
         "level_type": "alpha",
         "xref_suspected": false,
         "is_structural_candidate": true,
-        "parse_confidence": 0.5525,
+        "parse_confidence": 0.65,
         "demotion_reason": ""
       },
       {
@@ -836,9 +836,9 @@
         "depth": 1,
         "level_type": "alpha",
         "xref_suspected": true,
-        "is_structural_candidate": true,
-        "parse_confidence": 0.5,
-        "demotion_reason": ""
+        "is_structural_candidate": false,
+        "parse_confidence": 0.3,
+        "demotion_reason": "not_anchored; cross_reference"
       },
       {
         "id": "b",
@@ -847,9 +847,9 @@
         "depth": 1,
         "level_type": "alpha",
         "xref_suspected": true,
-        "is_structural_candidate": true,
-        "parse_confidence": 0.5,
-        "demotion_reason": ""
+        "is_structural_candidate": false,
+        "parse_confidence": 0.35,
+        "demotion_reason": "not_anchored; cross_reference"
       }
     ]
   }

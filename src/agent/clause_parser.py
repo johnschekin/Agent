@@ -33,6 +33,7 @@ from agent.enumerator import (
 from agent.enumerator import (
     check_anchor as check_anchor,
 )
+from agent.html_utils import ParagraphMeta
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -46,7 +47,6 @@ _WEIGHT_NOT_XREF = 0.15
 _WEIGHT_INDENT = 0.05
 
 _HEADER_MAX_LEN = 80
-_SINGLETON_PENALTY = 0.85
 _UNANCHORED_RUN_PENALTY = 0.60
 _ROOT_HIGH_LETTER_PENALTY = 0.60
 _INLINE_HIGH_LETTER_CONTINUATION_PENALTY = 0.35
@@ -253,7 +253,14 @@ class _MutableNode:
 # Xref detection (Phase 2)
 # ---------------------------------------------------------------------------
 
-def _is_xref(text: str, pos: int, match_end: int) -> bool:
+def _is_xref(
+    text: str,
+    pos: int,
+    match_end: int,
+    *,
+    level_type: str = "",
+    ordinal: int = 0,
+) -> bool:
     """Check if an enumerator at `pos` is part of a cross-reference.
 
     Uses both lookback (200 chars) and lookahead to detect xref context.
@@ -324,6 +331,23 @@ def _is_xref(text: str, pos: int, match_end: int) -> bool:
         # Require immediate lookahead context. Using search() can create
         # false positives when unrelated "... ) below" appears later.
         if _XREF_LOOKAHEAD_RE.match(lookahead_window.lstrip()):
+            return True
+
+    # Paired high-letter variable pattern: (x)...(y) or (x)...(y)...(z)
+    # within a 600-char window.  Credit agreements use these as variable
+    # placeholders like "the aggregate of amounts under (x) and (y)".
+    if level_type == "alpha" and ordinal >= 23:  # w=23, x=24, y=25, z=26
+        var_window = text[max(0, pos - 300):min(len(text), pos + 300)]
+        high_letters = re.findall(r"\([wxyz]\)", var_window.lower())
+        if len(high_letters) >= 2:
+            return True
+
+        # Connector-word patterns before high-letter labels
+        lookback_60 = text[max(0, pos - 60):pos].lower()
+        if re.search(
+            r"(?:either|both|clauses?|amounts?|under|aggregate)\s*$",
+            lookback_60,
+        ):
             return True
 
     return False
@@ -922,6 +946,7 @@ def _build_tree(
     *,
     enable_high_letter_parent_repair: bool = True,
     depth_overrides: dict[str, int] | None = None,
+    para_meta: list[ParagraphMeta] | None = None,
 ) -> list[_MutableNode]:
     """Stack-walk algorithm to build the clause tree with inline disambiguation.
 
@@ -1116,7 +1141,10 @@ def _build_tree(
                 depth = parent_depth + 1
 
         lk = _label_key(chosen)
-        xref = _is_xref(text, chosen.position, chosen.match_end)
+        xref = _is_xref(
+            text, chosen.position, chosen.match_end,
+            level_type=chosen.level_type, ordinal=chosen.ordinal,
+        )
         forced_parent_id = ""
         is_inline_high_letter_continuation = False
 
@@ -1333,6 +1361,7 @@ def _compute_confidence(
     *,
     max_depth: int = 4,
     preamble_inline_positions: set[int] | None = None,
+    para_meta: list[ParagraphMeta] | None = None,
 ) -> list[tuple[_MutableNode, bool, bool, bool, bool, float, str]]:
     """Compute per-node confidence flags with 5-signal scoring.
 
@@ -1357,19 +1386,42 @@ def _compute_confidence(
 
     # Pre-compute group properties
     group_run_ok: dict[tuple[str, str], bool] = {}
-    group_gap_ok: dict[tuple[str, str], bool] = {}
+
+    # Per-node gap scoring: compute each node's gap from its nearest
+    # predecessor sibling.  Unlike the old group-level boolean, this
+    # lets (a)(b)(c) keep gap_ok=True while (x) gets gap_ok=False.
+    node_gap_ok: dict[str, bool] = {}
+    # Track nodes that are "orphan high-alpha" — high-letter alpha clauses
+    # that follow low-letter structural siblings with a huge gap.
+    # These are almost always variable placeholders like (x)/(y)/(z).
+    orphan_high_alpha_ids: set[str] = set()
 
     for key, group in sibling_groups.items():
         # Run length: >= 2 siblings means the level is substantiated
         group_run_ok[key] = len(group) >= 2
 
-        # Gap: check for ordinal skips > 5
-        has_gap = False
-        for i in range(1, len(group)):
-            if group[i].ordinal - group[i - 1].ordinal > 5:
-                has_gap = True
-                break
-        group_gap_ok[key] = not has_gap
+        # Per-node gap: for each node, check distance to predecessor
+        for i, n in enumerate(group):
+            if i == 0:
+                # First sibling — gap from 0 to its ordinal
+                gap_from_pred = n.ordinal - 1  # ordinal 1 = no gap
+            else:
+                gap_from_pred = n.ordinal - group[i - 1].ordinal - 1
+
+            node_gap_ok[n.id] = gap_from_pred <= 5
+
+            # Orphan high-alpha detection: alpha clause at ordinal >= 20
+            # with gap >= 8 from nearest predecessor.  The predecessor
+            # must be at a low ordinal (< 15), confirming this is a
+            # placeholder pattern like (a)(b)(c)...(x)(y)(z).
+            if (
+                n.level_type == "alpha"
+                and n.ordinal >= 20
+                and gap_from_pred >= 8
+            ):
+                pred_ordinal = group[i - 1].ordinal if i > 0 else 0
+                if pred_ordinal < 15:
+                    orphan_high_alpha_ids.add(n.id)
 
     # Section-level density signals (used for targeted penalties).
     anchored_ratio = (
@@ -1396,17 +1448,21 @@ def _compute_confidence(
         for group in by_base.values():
             if len(group) < 2:
                 continue
-            # Find the best candidate: anchored + non-xref preferred
+            # Find the best candidate: anchored + non-xref preferred.
+            # Tiebreaker: prefer LATER positions — structural clauses
+            # come after their xrefs in introductory text.
             preferred = max(
                 group,
                 key=lambda n: (
                     1 if n.is_anchored else 0,
                     1 if not n.is_xref else 0,
-                    -n.span_start,  # earlier position as tiebreaker
+                    n.span_start,  # later position wins
                 ),
             )
-            if preferred.is_anchored and not preferred.is_xref:
-                preferred_duplicate_ids.add(preferred.id)
+            # Always select the best candidate as preferred, even if
+            # imperfect — prevents demoting ALL candidates when none
+            # are both anchored and non-xref.
+            preferred_duplicate_ids.add(preferred.id)
     # Detect root high-letter branches that are followed by low root-alpha
     # ordinals shortly afterward (a common inline-reference artifact).
     root_high_letter_with_low_reset_ids: set[str] = set()
@@ -1425,14 +1481,43 @@ def _compute_confidence(
                 root_high_letter_with_low_reset_ids.add(node.id)
                 break
 
+    # High-alpha-start detection: when the FIRST root-level alpha in a
+    # section starts at ordinal >= 23 (w), these are variable placeholders
+    # like "(x) aggregate amounts and (y) outstanding balance" — not
+    # structural clauses.  Demote all root-level high-letter alphas.
+    high_alpha_start_ids: set[str] = set()
+    if root_alphas_by_pos:
+        first_root_alpha = root_alphas_by_pos[0]
+        if first_root_alpha.ordinal >= 23:  # w=23, x=24, y=25, z=26
+            for n in root_alphas_by_pos:
+                if n.ordinal >= 23:
+                    high_alpha_start_ids.add(n.id)
+                    n.is_xref = True
+
     results: list[tuple[_MutableNode, bool, bool, bool, bool, float, str]] = []
 
     for n in nodes:
         key = (n.parent_id, n.level_type)
         anchor_ok = n.is_anchored
         run_length_ok = group_run_ok.get(key, False)
-        gap_ok = group_gap_ok.get(key, True)
+        gap_ok = node_gap_ok.get(n.id, True)
         not_xref = not n.is_xref
+
+        # Enhanced indentation score using HTML paragraph metadata.
+        # Structural labels are ALWAYS first content in their own <p>;
+        # xref/variable labels are ALWAYS mid-paragraph.
+        indent_score = n.indentation_score
+        if para_meta:
+            local_pos = n.span_start - global_offset
+            containing = _find_containing_paragraph(local_pos, para_meta)
+            if containing is not None and containing.char_offset >= 0:
+                distance = local_pos - containing.char_offset
+                if distance < 5:
+                    # At paragraph start — strong structural signal
+                    indent_score = 1.0
+                else:
+                    # Mid-paragraph — likely xref or variable
+                    indent_score = 0.0
 
         # Full 5-signal scoring
         confidence = (
@@ -1440,12 +1525,22 @@ def _compute_confidence(
             + _WEIGHT_RUN * (1.0 if run_length_ok else 0.0)
             + _WEIGHT_GAP * (1.0 if gap_ok else 0.0)
             + _WEIGHT_NOT_XREF * (1.0 if not_xref else 0.0)
-            + _WEIGHT_INDENT * n.indentation_score
+            + _WEIGHT_INDENT * indent_score
         )
 
-        # Singleton penalty instead of hard demotion.
-        if not run_length_ok and not _RESERVED_SECTION_RE.search(n.header_text or ""):
-            confidence *= _SINGLETON_PENALTY
+        # Singleton hard demotion: a single isolated enumerator at a
+        # given (parent, level_type) is almost never structural in legal
+        # contracts.  Cap confidence below threshold to force demotion.
+        # Exceptions:
+        #   1. [Reserved] / intentionally omitted sections
+        #   2. Anchored + non-xref singletons with real body text — these
+        #      are legitimate single-clause subsections (common in legal
+        #      text, e.g., a section with only one sub-clause).
+        if not run_length_ok:
+            is_reserved = _RESERVED_SECTION_RE.search(n.header_text or "")
+            is_anchored_genuine = anchor_ok and not_xref
+            if not is_reserved and not is_anchored_genuine:
+                confidence = min(confidence, 0.45)
 
         # Unanchored long runs in dense text are a frequent false-structure source.
         if is_dense_low_anchor_section and run_length_ok and not anchor_ok:
@@ -1465,6 +1560,18 @@ def _compute_confidence(
             confidence *= _ROOT_HIGH_LETTER_PENALTY
         if n.id in root_high_letter_with_low_reset_ids:
             confidence *= 0.55
+
+        # High-alpha-start demotion: root-level (w)(x)(y)(z) when the
+        # section's first alpha starts at ordinal >= 23.
+        if n.id in high_alpha_start_ids:
+            confidence = min(confidence, 0.35)
+
+        # Orphan high-alpha demotion: alpha clauses at ordinal >= 20 that
+        # create a gap >= 8 from their nearest low-ordinal predecessor.
+        # Pattern: real (a)(b)(c) followed by variable placeholders (x)(y)(z).
+        # Hard-demote — these are NEVER structural.
+        if n.id in orphan_high_alpha_ids:
+            confidence = min(confidence, 0.30)
 
         # Depth-1 strictness: unanchored xref-like alpha nodes are usually
         # inline references (e.g., "Section 2.14(a)") and should require
@@ -1613,16 +1720,24 @@ def _compute_confidence(
     # ── P0: Duplicate-lineage demotion ─────────────────────────────
     # Any node whose ID contains _dup is an artifact of duplicate ID
     # collision.  Demote the entire lineage (root + descendants).
+    # Preferred duplicates AND their descendants are protected.
     duplicate_lineage_ids = {n.id for n in nodes if "_dup" in n.id}
     duplicate_root_ids = {
         n.id for n in nodes if re.search(r"_dup\d+$", n.id)
     }
+    # Expand preferred set to include descendants of preferred dups
+    protected_dup_ids = set(preferred_duplicate_ids)
+    for nid in duplicate_lineage_ids:
+        for pref_id in preferred_duplicate_ids:
+            if nid.startswith(pref_id + "."):
+                protected_dup_ids.add(nid)
+                break
     for idx, (node, a_ok, rl_ok, g_ok, _s, _c, _r) in enumerate(
         results,
     ):
         if (
             node.id in duplicate_lineage_ids
-            and node.id not in preferred_duplicate_ids
+            and node.id not in protected_dup_ids
         ):
             results[idx] = (
                 node, a_ok, rl_ok, g_ok,
@@ -1727,6 +1842,48 @@ def _compute_confidence(
 
 
 # ---------------------------------------------------------------------------
+# Paragraph metadata helpers
+# ---------------------------------------------------------------------------
+
+
+def _find_containing_paragraph(
+    pos: int,
+    para_meta: list[ParagraphMeta],
+) -> ParagraphMeta | None:
+    """Find the ParagraphMeta whose char_offset region contains *pos*.
+
+    Uses bisect for O(log n) lookup.  Paragraphs are assumed to be sorted
+    by ``char_offset`` in ascending order, with each paragraph spanning
+    from its ``char_offset`` to the next paragraph's ``char_offset``.
+
+    Args:
+        pos: Character position in the normalized text.
+        para_meta: Sorted list of ParagraphMeta (by char_offset).
+
+    Returns:
+        The containing ParagraphMeta, or None if *pos* falls before all
+        paragraphs or *para_meta* is empty.
+    """
+    if not para_meta:
+        return None
+
+    # Build list of offsets for bisect (only consider paragraphs with
+    # valid char_offsets, i.e. >= 0)
+    offsets = [m.char_offset for m in para_meta if m.char_offset >= 0]
+    valid_metas = [m for m in para_meta if m.char_offset >= 0]
+
+    if not offsets:
+        return None
+
+    # bisect_right gives us the index of the first offset > pos,
+    # so the containing paragraph is at index - 1.
+    idx = bisect.bisect_right(offsets, pos) - 1
+    if idx < 0:
+        return None
+    return valid_metas[idx]
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -1735,6 +1892,7 @@ def parse_clauses(
     *,
     global_offset: int = 0,
     max_depth: int = 4,
+    para_meta: list[ParagraphMeta] | None = None,
 ) -> list[ClauseNode]:
     """Parse enumerated clauses in text into a flat list of ClauseNode.
 
@@ -1752,6 +1910,10 @@ def parse_clauses(
         text: Section text to parse.
         global_offset: Offset to add to all positions (for global coordinates).
         max_depth: Maximum nesting depth to emit (1-4). Defaults to 4.
+        para_meta: Optional paragraph metadata extracted from HTML before
+            normalization.  Threaded to ``_build_tree`` and
+            ``_compute_confidence`` for future use as a structural signal
+            (Task 5).  Currently accepted but not used in scoring.
 
     Returns:
         Flat list of ClauseNode (tree structure via parent_id/children_ids).
@@ -1809,6 +1971,7 @@ def parse_clauses(
         inline_positions,
         enable_high_letter_parent_repair=max_depth > 1,
         depth_overrides=depth_overrides,
+        para_meta=para_meta,
     )
     if not mutable_nodes:
         return []
@@ -1837,6 +2000,7 @@ def parse_clauses(
         global_offset,
         max_depth=max_depth,
         preamble_inline_positions=preamble_positions,
+        para_meta=para_meta,
     )
 
     # Convert to frozen ClauseNode

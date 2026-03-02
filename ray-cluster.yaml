@@ -1,27 +1,31 @@
 # Ray cluster configuration for corpus build pipeline.
 #
-# Uses the trimmed corpus (3,298 docs, one per CIK, amendments excluded):
-#   documents-trimmed/  — 3,298 HTML credit agreements
-#   metadata-trimmed/   — 3,298 .meta.json sidecars
+# Pre-baked AMI: ami-01f8a0aa343c4cbd7 (2026-03-02)
+#   Based on Ubuntu 24.04 LTS with Python 3.12, Ray, and all pip deps
+#   pre-installed.  Cold start: ~45s (vs ~3 min with setup_commands).
+#
+# Corpus: 3,106 docs in S3 at documents-local-3106/ and metadata-local-3106/
 #
 # Launch:  ray up ray-cluster.yaml --yes
 # Submit:  ray exec ray-cluster.yaml \
 #            '/home/ubuntu/venv/bin/python3 /home/ubuntu/agent/scripts/build_corpus_ray_v2.py \
 #            --bucket edgar-pipeline-documents-216213517387 \
+#            --doc-prefix documents-local-3106 \
+#            --meta-prefix metadata-local-3106 \
 #            --output /home/ubuntu/corpus_index/corpus.duckdb \
-#            --s3-upload s3://edgar-pipeline-documents-216213517387/corpus_index/corpus-trimmed.duckdb \
+#            --s3-upload s3://edgar-pipeline-documents-216213517387/corpus_index/corpus.duckdb \
 #            --batch-size 100 --force -v'
 # Teardown: ray down ray-cluster.yaml --yes
 
 cluster_name: corpus-build
 
-max_workers: 8
+max_workers: 5  # 5× c6i.4xlarge = 80 vCPUs; under 128 vCPU limit
 
 provider:
     type: aws
     region: us-east-1
     availability_zone: us-east-1a
-    cache_stopped_nodes: False
+    cache_stopped_nodes: True  # Faster restarts for iterative dev (~30s vs ~3 min)
 
 auth:
     ssh_user: ubuntu
@@ -33,7 +37,7 @@ available_node_types:
     ray.head.default:
         node_config:
             InstanceType: c6i.2xlarge  # 8 vCPU, 16GB — runs writer actor + orchestrator
-            ImageId: ami-0071174ad8cbb9e17  # Ubuntu 24.04 LTS (2026-02-18) — Python 3.12
+            ImageId: ami-01f8a0aa343c4cbd7  # Pre-baked: Ubuntu 24.04, Python 3.12, Ray, all deps
             KeyName: ray-corpus
             BlockDeviceMappings:
                 - DeviceName: /dev/sda1
@@ -48,30 +52,28 @@ available_node_types:
     ray.worker.default:
         node_config:
             InstanceType: c6i.4xlarge  # 16 vCPU, 32GB — NLP processing
-            ImageId: ami-0071174ad8cbb9e17  # Ubuntu 24.04 LTS (2026-02-18) — Python 3.12
+            ImageId: ami-01f8a0aa343c4cbd7  # Pre-baked: Ubuntu 24.04, Python 3.12, Ray, all deps
             KeyName: ray-corpus
             IamInstanceProfile:
                 Arn: arn:aws:iam::216213517387:instance-profile/ray-corpus-worker
         resources:
             CPU: 14  # Reserve 2 for system overhead
-        min_workers: 1
-        max_workers: 3  # 32 vCPU limit: head (8) + 1 worker (16) = 24; room for 1 more c6i.4xlarge if limit raised
+        min_workers: 5
+        max_workers: 5  # 76 usable CPUs: head (6) + 5 workers (14 each)
 
 # Autoscaler settings
 upscaling_speed: 1.0
 idle_timeout_minutes: 5
 
+# Minimal setup: deps are pre-baked in AMI.  Only re-install the
+# editable package so code changes are picked up on each `ray up`.
+# Note: Ubuntu 24.04 marks system Python as "externally managed" (PEP 668).
+# Ray injects bare `pip install boto3` which fails.  Remove the marker
+# and symlink pip to the venv so all pip commands work.
 setup_commands:
-    - sudo apt-get update -qq && sudo apt-get install -y -qq python3-pip python3-venv python3-dev build-essential python-is-python3 > /dev/null 2>&1
-    - python3 -m venv /home/ubuntu/venv
-    - /home/ubuntu/venv/bin/pip install --upgrade pip setuptools wheel
-    - cd /home/ubuntu/agent && /home/ubuntu/venv/bin/pip install -e ".[ray]"
-    - /home/ubuntu/venv/bin/pip install boto3 duckdb orjson pyarrow
-    - sudo ln -sf /home/ubuntu/venv/bin/ray /usr/local/bin/ray
-    - sudo ln -sf /home/ubuntu/venv/bin/python3 /usr/local/bin/python3-venv
-
-head_setup_commands:
-    - /home/ubuntu/venv/bin/pip install tqdm
+    - sudo rm -f /usr/lib/python3.12/EXTERNALLY-MANAGED 2>/dev/null; sudo ln -sf /home/ubuntu/venv/bin/pip /usr/local/bin/pip 2>/dev/null; sudo ln -sf /home/ubuntu/venv/bin/pip3 /usr/local/bin/pip3 2>/dev/null; true
+    - /home/ubuntu/venv/bin/pip install -e "/home/ubuntu/agent[ray]" -q 2>/dev/null || true
+    - mkdir -p /home/ubuntu/corpus_index/shards
 
 head_start_ray_commands:
     - ray stop

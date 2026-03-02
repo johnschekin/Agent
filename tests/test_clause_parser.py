@@ -648,8 +648,12 @@ class TestConfidenceScoring:
         assert not node_i.is_structural_candidate
         assert node_i.demotion_reason == "singleton"
 
-    def test_duplicate_collision_node_demoted(self) -> None:
-        """Duplicate collision nodes (_dup) are always demoted (P0 fix)."""
+    def test_duplicate_collision_preferred_preserved(self) -> None:
+        """Best duplicate candidate is preserved; non-preferred demoted (P0 fix).
+
+        When both duplicates are genuine (anchored, non-xref), the later
+        position is preferred (structural clauses come after xrefs).
+        """
         text = (
             "(a) First parent text.\n"
             "(i) first child under first parent.\n"
@@ -661,9 +665,8 @@ class TestConfidenceScoring:
         nodes = parse_clauses(text)
         node_dup_parent = next((n for n in nodes if n.id == "a_dup2"), None)
         assert node_dup_parent is not None
-        assert not node_dup_parent.is_structural_candidate
-        assert node_dup_parent.parse_confidence == 0.0
-        assert node_dup_parent.demotion_reason == "duplicate_id_collision"
+        # Preferred duplicate (later position) is preserved as structural
+        assert node_dup_parent.is_structural_candidate
 
     def test_xref_root_parent_not_rehabilitated_from_children(self) -> None:
         """xref-like root parent should remain demoted even with child run."""
@@ -1131,10 +1134,15 @@ class TestDuplicateIdFormat:
 
 
 class TestDuplicateLineageDemotion:
-    """P0: Duplicate-lineage nodes are always demoted (root + descendants)."""
+    """P0: Duplicate-lineage demotion — preferred dup survives, non-preferred demoted."""
 
-    def test_dup_descendant_demoted(self) -> None:
-        """Children of _dup nodes inherit duplicate-lineage demotion."""
+    def test_dup_preferred_survives(self) -> None:
+        """When both duplicates are genuine (anchored, non-xref), preferred survives.
+
+        The later position is preferred because structural clauses come
+        after their xrefs.  Both the preferred dup and its descendants
+        should remain structural.
+        """
         text = (
             "(a) First parent text.\n"
             "(i) first child under first parent.\n"
@@ -1145,19 +1153,19 @@ class TestDuplicateLineageDemotion:
         )
         nodes = parse_clauses(text)
         by_id = {n.id: n for n in nodes}
-        # a_dup2 is the collision root
-        assert not by_id["a_dup2"].is_structural_candidate
-        assert by_id["a_dup2"].demotion_reason == "duplicate_id_collision"
-        assert by_id["a_dup2"].parse_confidence == 0.0
-        # a_dup2.i and a_dup2.ii are descendants
+        # a_dup2 is the preferred duplicate (later position) — survives
+        assert by_id["a_dup2"].is_structural_candidate
+        # a_dup2's children also survive since parent is structural
         for cid in ("a_dup2.i", "a_dup2.ii"):
             node = by_id[cid]
-            assert not node.is_structural_candidate, f"{cid} should be demoted"
-            assert node.demotion_reason == "duplicate_lineage_descendant"
-            assert node.parse_confidence == 0.0
+            assert node.is_structural_candidate, f"{cid} should survive under preferred dup"
 
-    def test_dup_root_demoted(self) -> None:
-        """The _dupN collision root itself is demoted."""
+    def test_dup_root_preferred_survives(self) -> None:
+        """The later-position _dupN is preferred and survives as structural.
+
+        Task 2 fix: the later position wins because structural clauses
+        appear after their cross-references.
+        """
         text = (
             "(a) First provision.\n"
             "(b) Second provision.\n"
@@ -1166,8 +1174,9 @@ class TestDuplicateLineageDemotion:
         nodes = parse_clauses(text)
         dup = next((n for n in nodes if n.id == "a_dup2"), None)
         assert dup is not None
-        assert not dup.is_structural_candidate
-        assert dup.demotion_reason == "duplicate_id_collision"
+        # Later-position dup is preferred — survives as structural
+        assert dup.is_structural_candidate
+        assert dup.demotion_reason == ""
 
     def test_depth1_preserves_anchored_duplicate_over_inline_reference(self) -> None:
         """Depth-1 mode keeps anchored real clauses even if inline refs collide."""
@@ -1239,8 +1248,13 @@ class TestUpwardStructuralPropagation:
         if "a" in by_id and not by_id["a"].is_structural_candidate:
             assert not by_id["a"].is_structural_candidate
 
-    def test_upward_propagation_dup_excluded(self) -> None:
-        """Duplicate-lineage parents are never promoted even with structural children."""
+    def test_upward_propagation_dup_preferred_survives(self) -> None:
+        """Later-position duplicate (preferred) survives with its children.
+
+        Task 2 fix: the later position wins because structural clauses
+        come after their cross-references. The preferred dup and its
+        children remain structural.
+        """
         text = (
             "(a) First parent text.\n"
             "(i) first child under first parent.\n"
@@ -1252,8 +1266,9 @@ class TestUpwardStructuralPropagation:
         nodes = parse_clauses(text)
         dup = next((n for n in nodes if n.id == "a_dup2"), None)
         assert dup is not None
-        assert not dup.is_structural_candidate, "Dup parents must stay demoted"
-        assert "duplicate" in dup.demotion_reason
+        # Later-position dup is preferred — survives as structural
+        assert dup.is_structural_candidate, "Preferred dup should survive"
+        assert dup.demotion_reason == ""
 
     def test_upward_propagation_xref_parent_allowed(self) -> None:
         """xref-flagged parent with structural children IS promoted.

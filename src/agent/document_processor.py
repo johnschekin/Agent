@@ -28,7 +28,7 @@ from agent.classifier import (
 from agent.clause_parser import ClauseNode, parse_clauses
 from agent.definitions import DefinedTerm, extract_definitions
 from agent.doc_parser import DocOutline
-from agent.html_utils import normalize_html, strip_html
+from agent.html_utils import extract_paragraph_metadata, normalize_html, strip_html
 from agent.materialized_features import build_clause_feature, build_section_feature
 from agent.metadata import (
     extract_admin_agent,
@@ -294,8 +294,9 @@ def process_document_text(
     if not text or len(text) < 100:
         return None
 
-    # Step 2: Normalize HTML
+    # Step 2: Normalize HTML and extract paragraph metadata
     normalized_text, _inverse_map = normalize_html(html)
+    para_meta = extract_paragraph_metadata(html, normalized_text=normalized_text)
 
     # Step 3: Content-addressed doc_id
     doc_id = compute_doc_id(normalized_text)
@@ -424,6 +425,7 @@ def process_document_text(
         clauses = parse_clauses(
             section_text_slice,
             global_offset=section.char_start,
+            para_meta=para_meta,
         )
         for clause in clauses:
             all_clauses.append((section.number, clause))
@@ -443,6 +445,7 @@ def process_document_text(
                 clauses = parse_clauses(
                     section_text_slice,
                     global_offset=section.char_start,
+                    para_meta=para_meta,
                 )
                 for clause in clauses:
                     fallback_clauses.append((section.number, clause))

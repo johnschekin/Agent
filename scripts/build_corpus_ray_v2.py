@@ -1309,7 +1309,17 @@ def main() -> None:
         # -------------------------------------------------------------------
         # Step 5: Process documents + write Parquet shards
         # -------------------------------------------------------------------
-        wave_size = num_cpus * 4  # 4x CPUs in flight (reduced from 8x)
+        # Dynamic wave sizing: re-check cluster resources so workers that
+        # join after script start are utilised immediately.
+        def _current_wave_size() -> int:
+            try:
+                resources = ray.cluster_resources()
+                cpus = int(resources.get("CPU", num_cpus))
+            except Exception:
+                cpus = num_cpus
+            return max(cpus * 4, 24)  # At least 24 in-flight
+
+        wave_size = _current_wave_size()
         total = len(work_pairs)
         submitted = 0
         completed = 0
@@ -1333,7 +1343,15 @@ def main() -> None:
                 total, wave_size, num_cpus, args.batch_size,
             )
 
+            last_wave_check = time.time()
+
             while submitted < total or active_futures:
+                # Periodically re-check cluster size for dynamic wave sizing
+                now = time.time()
+                if now - last_wave_check > 30:
+                    wave_size = _current_wave_size()
+                    last_wave_check = now
+
                 # Fill up to wave_size active tasks
                 while len(active_futures) < wave_size and submitted < total:
                     doc_key, meta_key = next(pair_iter)
