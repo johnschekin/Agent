@@ -1,0 +1,22 @@
+{
+  "audit_version": 1,
+  "canonical_repo_name": "Vantage Corpus",
+  "canonical_repo_slug": "vantage-corpus",
+  "platform_repo_slug": "vantage-platform",
+  "required_env_vars": [
+    "VANTAGE_PLATFORM_ROOT",
+    "VANTAGE_CORPUS_ROOT",
+    "VANTAGE_PARSER_ROOT",
+    "VANTAGE_EXTRACTION_ROOT",
+    "VANTAGE_RELEASE_CACHE_ROOT"
+  ],
+  "required_release_inputs": [
+    "VANTAGE_CORPUS_MANIFEST_URI",
+    "VANTAGE_RAW_ASSET_MIRROR_URI",
+    "VANTAGE_PARSER_RELEASE_URI"
+  ],
+  "sibling_repo_slugs": [
+    "vantage-parser",
+    "vantage-extraction"
+  ]
+}
