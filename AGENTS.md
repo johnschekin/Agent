@@ -9,14 +9,14 @@ Operational context for local development in this repo, with an emphasis on reli
 Run from `dashboard/`:
 
 ```bash
-cd /Users/johnchtchekine/Projects/Agent/dashboard
+cd /Users/johnchtchekine/Projects/vantage-corpus/dashboard
 python3 -m uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
 Background variant:
 
 ```bash
-cd /Users/johnchtchekine/Projects/Agent/dashboard
+cd /Users/johnchtchekine/Projects/vantage-corpus/dashboard
 nohup python3 -m uvicorn api.server:app --host 127.0.0.1 --port 8000 > /tmp/ontology-links-backend.log 2>&1 &
 ```
 
@@ -30,7 +30,7 @@ curl -s http://127.0.0.1:8000/api/health
 Run from `dashboard/`:
 
 ```bash
-cd /Users/johnchtchekine/Projects/Agent/dashboard
+cd /Users/johnchtchekine/Projects/vantage-corpus/dashboard
 NEXT_PUBLIC_API_URL=http://127.0.0.1:8000 npm run dev -- --hostname 127.0.0.1 --port 3000
 ```
 
